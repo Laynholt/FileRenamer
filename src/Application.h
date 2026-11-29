@@ -163,6 +163,7 @@ private:
     bool m_infoWindowClassRegistered = false;
     bool m_messageWindowClassRegistered = false;
     bool m_updateBusy = false;
+    bool m_initialActivationDone = false;
 
     std::unique_ptr<ToolTip> m_tooltil;
 

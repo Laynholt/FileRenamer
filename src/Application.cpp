@@ -103,6 +103,7 @@ constexpr UINT_PTR TEXT_CONTEXT_SUBCLASS_ID = 1;
 constexpr UINT WM_APP_FOLDER_CONTENT_CHANGED = WM_APP + 1;
 constexpr UINT WM_APP_UPDATE_CHECK_COMPLETED = WM_APP + 2;
 constexpr UINT WM_APP_UPDATE_INSTALL_COMPLETED = WM_APP + 3;
+constexpr UINT WM_APP_SYNC_EXPLORER = WM_APP + 4;
 
 struct UpdateInstallResult {
     bool success;
@@ -274,10 +275,9 @@ bool Application::Initialize(HINSTANCE hInstance) {
     GetClientRect(m_hWnd, &clientRect);
     OnResize(clientRect.right - clientRect.left, clientRect.bottom - clientRect.top);
 
-    SetTimer(m_hWnd, EXPLORER_SYNC_TIMER_ID, EXPLORER_SYNC_INTERVAL_MS, nullptr);
-
     PrefillFolderFromExplorer();
     UpdatePreview();
+    SetTimer(m_hWnd, EXPLORER_SYNC_TIMER_ID, EXPLORER_SYNC_INTERVAL_MS, nullptr);
     return true;
 }
 
@@ -462,6 +462,10 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
 
+    case WM_APP_SYNC_EXPLORER:
+        SyncFolderFromExplorer();
+        return 0;
+
     case WM_COMMAND:
         {
             HWND source = reinterpret_cast<HWND>(lParam);
@@ -524,7 +528,11 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
 
     case WM_ACTIVATE:
         if (LOWORD(wParam) != WA_INACTIVE) {
-            SyncFolderFromExplorer();
+            if (m_initialActivationDone) {
+                PostMessageW(m_hWnd, WM_APP_SYNC_EXPLORER, 0, 0);
+            } else {
+                m_initialActivationDone = true;
+            }
         } else if (!m_applyingSuggestion) {
             HideSuggestions();
         }
@@ -734,7 +742,18 @@ void Application::OnPaint() {
 
     RECT clientRect = {};
     GetClientRect(m_hWnd, &clientRect);
-    UiRenderer::DrawBackground(hdc, clientRect);
+    const int width = clientRect.right - clientRect.left;
+    const int height = clientRect.bottom - clientRect.top;
+    if (width <= 0 || height <= 0) {
+        EndPaint(m_hWnd, &ps);
+        return;
+    }
+
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP memBitmap = CreateCompatibleBitmap(hdc, width, height);
+    HGDIOBJ oldBitmap = SelectObject(memDC, memBitmap);
+
+    UiRenderer::DrawBackground(memDC, clientRect);
 
     const int outerMargin = 14;
     const int formCardHeight = 232;
@@ -756,8 +775,13 @@ void Application::OnPaint() {
         clientRect.bottom - outerMargin
     };
 
-    UiRenderer::DrawCard(hdc, formCard);
-    UiRenderer::DrawCard(hdc, previewCard, L"Предпросмотр", m_previewBadgeText, m_previewBadgeColor);
+    UiRenderer::DrawCard(memDC, formCard);
+    UiRenderer::DrawCard(memDC, previewCard, L"Предпросмотр", m_previewBadgeText, m_previewBadgeColor);
+
+    BitBlt(hdc, 0, 0, width, height, memDC, 0, 0, SRCCOPY);
+    SelectObject(memDC, oldBitmap);
+    DeleteObject(memBitmap);
+    DeleteDC(memDC);
 
     EndPaint(m_hWnd, &ps);
 }

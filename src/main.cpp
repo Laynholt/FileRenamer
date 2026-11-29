@@ -1,6 +1,7 @@
 #include "Application.h"
 
 #include <windows.h>
+#include <dwmapi.h>
 
 int APIENTRY wWinMain(
     _In_ HINSTANCE hInstance,
@@ -18,8 +19,15 @@ int APIENTRY wWinMain(
     }
 
     HWND hWnd = app.GetMainWindow();
+    // Cloak the window during its initial ShowWindow + full child paint so DWM
+    // reveals it only after every control has rendered its dark frame (no white flash).
+    BOOL cloak = TRUE;
+    DwmSetWindowAttribute(hWnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
     ShowWindow(hWnd, nCmdShow == SW_SHOWMINIMIZED ? SW_SHOWNORMAL : nCmdShow);
-    UpdateWindow(hWnd);
+    RedrawWindow(hWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    DwmFlush();
+    cloak = FALSE;
+    DwmSetWindowAttribute(hWnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
 
     return app.Run();
 }

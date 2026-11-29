@@ -147,6 +147,10 @@ int wmain(int argc, wchar_t** argv) {
             main = FindProcessWindow(process.dwProcessId, L"FileRenamerWinApiClass");
             return main != nullptr && IsWindowVisible(main) && GetDlgItem(main, 1008) != nullptr;
         }, "main window is visible and initialized");
+        // Round-trip a message so wWinMain finishes initial RedrawWindow + uncloak before capture.
+        SendMessageW(main, WM_NULL, 0, 0);
+        fs::create_directories(L"ui-artifacts");
+        Capture(main, L"ui-artifacts/startup.bmp");
 
         auto control = [&](int id) { return GetDlgItem(main, id); };
         HWND folderEdit = InnerEdit(control(1001));
