@@ -383,6 +383,7 @@ void Application::Shutdown() {
     if (m_hSuggestionWindow && IsWindow(m_hSuggestionWindow)) DestroyWindow(m_hSuggestionWindow);
     m_hSuggestionWindow = nullptr;
 
+    m_toast.Destroy();
     m_previewTable.Destroy();
 
     if (m_hWnd && IsWindow(m_hWnd)) {
@@ -520,10 +521,12 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_SIZE:
         HideSuggestions();
         OnResize(LOWORD(lParam), HIWORD(lParam));
+        m_toast.Reposition();
         return 0;
 
     case WM_MOVE:
         HideSuggestions();
+        m_toast.Reposition();
         break;
 
     case WM_ACTIVATE:
@@ -1594,13 +1597,20 @@ void Application::RenameFiles() {
     );
 
     if (collectResult.operations.empty()) {
-        ShowStyledMessage(L"Внимание", collectResult.status);
+        m_toast.Show(m_hWnd, m_hInstance, ToastNotification::Kind::Info,
+                     L"Нет совпадений", collectResult.status);
         return;
     }
 
+    const size_t totalInFolder = RenamerCore::CollectOperations(folderText, L"", L"", false, false).totalCount;
+    const fs::path folderPath(folderText);
+    std::wstring folderDisplay = folderPath.filename().wstring();
+    if (folderDisplay.empty()) folderDisplay = folderText;
+
     const RenamerCore::ExecuteResult executeResult = RenamerCore::ExecuteRename(collectResult.operations);
     if (executeResult.status == RenamerCore::ExecuteStatus::NoChanges) {
-        ShowStyledMessage(L"Готово", executeResult.message);
+        m_toast.Show(m_hWnd, m_hInstance, ToastNotification::Kind::Info,
+                     L"Изменений нет", L"Имена уже соответствуют шаблону");
         return;
     }
 
@@ -1610,8 +1620,11 @@ void Application::RenameFiles() {
         return;
     }
 
-    const std::wstring successMessage = L"Переименовано элементов: " + std::to_wstring(executeResult.renamedCount);
-    ShowStyledMessage(L"Готово", successMessage);
+    const size_t denom = (std::max)(totalInFolder, executeResult.renamedCount);
+    const std::wstring title = L"Переименовано " + std::to_wstring(executeResult.renamedCount) +
+                               L" из " + std::to_wstring(denom);
+    const std::wstring subtitle = L"Папка: " + folderDisplay;
+    m_toast.Show(m_hWnd, m_hInstance, ToastNotification::Kind::Success, title, subtitle);
     UpdatePreview();
 }
 

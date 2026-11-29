@@ -333,11 +333,11 @@ std::vector<RenameSuggestion> SuggestPatterns(const std::vector<RenameOperation>
     if (entries.empty()) return result;
 
     std::vector<RankedSuggestion> candidates;
-    std::set<std::wstring> seenPatterns;
+    std::set<std::pair<std::wstring, std::wstring>> seenPairs;
     size_t orderCounter = 0;
 
     auto addCandidate = [&](RenameSuggestion s, PriorityRank rank) {
-        if (!seenPatterns.insert(s.pattern).second) return;
+        if (!seenPairs.insert({ s.pattern, s.replacement }).second) return;
         if (Measure(s, entries, ignoreCase)) {
             candidates.push_back({ std::move(s), rank, orderCounter++ });
         }
@@ -359,29 +359,35 @@ std::vector<RenameSuggestion> SuggestPatterns(const std::vector<RenameOperation>
         parsedEntries.push_back(std::move(p));
     }
 
-    struct ClusterKey {
+    struct TitleKey {
         std::wstring normalizedTitle;
-        SlotKind slot;
         bool isDirectory;
-        std::wstring keyword;
 
-        bool operator<(const ClusterKey& other) const {
+        bool operator<(const TitleKey& other) const {
             if (normalizedTitle != other.normalizedTitle) return normalizedTitle < other.normalizedTitle;
-            if (slot != other.slot) return slot < other.slot;
-            if (isDirectory != other.isDirectory) return isDirectory < other.isDirectory;
-            return keyword < other.keyword;
+            return isDirectory < other.isDirectory;
         }
     };
 
-    std::map<ClusterKey, std::vector<const ParsedEntry*>> clusters;
+    std::map<TitleKey, std::vector<const ParsedEntry*>> titleGroups;
     for (const auto& p : parsedEntries) {
-        if (p.slot == SlotKind::None || p.normalizedTitle.empty()) continue;
-        clusters[{ p.normalizedTitle, p.slot, p.isDirectory, p.keyword }].push_back(&p);
+        if (p.normalizedTitle.empty()) continue;
+        titleGroups[{ p.normalizedTitle, p.isDirectory }].push_back(&p);
     }
 
-    for (const auto& [key, members] : clusters) {
-        const bool allowSingle = (validCount <= 2) && (members.front()->hasTrailingId || key.slot != SlotKind::None);
-        if (members.size() < 2 && !allowSingle) continue;
+    size_t singleClustersAdded = 0;
+    auto isTrailingStyle = [](SlotKind k) {
+        return k == SlotKind::TrailingBracket || k == SlotKind::TrailingParens || k == SlotKind::TrailingNumber;
+    };
+
+    auto emitNumberedCluster = [&](const std::vector<const ParsedEntry*>& members, bool isDirectory,
+                                   SlotKind uniformSlot, bool mixedTrailing) {
+        if (members.empty()) return;
+        const bool isSingle = (members.size() < 2);
+        const bool worthySingle = !isDirectory && singleClustersAdded < 4 &&
+            (members.front()->hasTrailingId || members.front()->rawTitle.size() >= 18 || validCount <= 4);
+        if (isSingle && !worthySingle) return;
+        if (isSingle) ++singleClustersAdded;
 
         bool hasMixedCase = false;
         bool hasRange = false;
@@ -397,34 +403,39 @@ std::vector<RenameSuggestion> SuggestPatterns(const std::vector<RenameOperation>
         const std::wstring numGroup = hasRange ? L"([0-9]+(?:-[0-9]+)?)" : L"([0-9]+)";
         const std::wstring titleRegex = TitleToRegex(members.front()->rawTitle);
         const std::wstring idPart = clusterHasId ? OPT_ID_TAG : L"";
-        const std::wstring extPart = key.isDirectory ? L"$" : EXT_GROUP;
+        const std::wstring extPart = isDirectory ? L"$" : EXT_GROUP;
 
         RenameSuggestion s;
-        s.title = L"Блок: «" + TruncateDisplay(firstCollapsed, 38) + L"»" + SlotLabel(key.slot);
+        s.title = L"Блок: «" + TruncateDisplay(firstCollapsed, 38) + L"»" +
+                  (mixedTrailing ? L" (номер)" : SlotLabel(uniformSlot));
         s.requiresIgnoreCase = !ignoreCase && hasMixedCase;
 
-        switch (key.slot) {
-        case SlotKind::LeadingBracket:
-            s.pattern = L"^\\[" + numGroup + L"\\][ ._-]*" + titleRegex + idPart + extPart;
-            break;
-        case SlotKind::TrailingBracket:
-            s.pattern = L"^" + titleRegex + L"[ ._-]*\\[" + numGroup + L"\\]" + idPart + extPart;
-            break;
-        case SlotKind::KeywordNumber:
-            s.pattern = L"^" + titleRegex + L"[ ._\\-!,:]+(?:" + EscapeRegex(members.front()->rawKeyword) +
-                        L")\\s*[#№]?\\s*" + numGroup + idPart + extPart;
-            break;
-        case SlotKind::TrailingParens:
-            s.pattern = L"^" + titleRegex + L"\\s*\\(" + numGroup + L"\\)" + idPart + extPart;
-            break;
-        case SlotKind::TrailingNumber:
-            s.pattern = L"^" + titleRegex + L"[ ._\\-!#№]+" + numGroup + idPart + extPart;
-            break;
-        case SlotKind::None:
-            continue;
+        if (mixedTrailing) {
+            s.pattern = L"^" + titleRegex + L"[ ._\\-!#№]*[\\[\\(]?" + numGroup + L"[\\]\\)]?" + idPart + extPart;
+        } else {
+            switch (uniformSlot) {
+            case SlotKind::LeadingBracket:
+                s.pattern = L"^\\[" + numGroup + L"\\][ ._-]*" + titleRegex + idPart + extPart;
+                break;
+            case SlotKind::TrailingBracket:
+                s.pattern = L"^" + titleRegex + L"[ ._-]*\\[" + numGroup + L"\\]" + idPart + extPart;
+                break;
+            case SlotKind::KeywordNumber:
+                s.pattern = L"^" + titleRegex + L"[ ._\\-!,:]+(?:" + EscapeRegex(members.front()->rawKeyword) +
+                            L")\\s*[#№]?\\s*" + numGroup + idPart + extPart;
+                break;
+            case SlotKind::TrailingParens:
+                s.pattern = L"^" + titleRegex + L"[ ._-]*\\(" + numGroup + L"\\)" + idPart + extPart;
+                break;
+            case SlotKind::TrailingNumber:
+                s.pattern = L"^" + titleRegex + L"[ ._\\-!#№]+" + numGroup + idPart + extPart;
+                break;
+            case SlotKind::None:
+                return;
+            }
         }
 
-        if (key.isDirectory) {
+        if (isDirectory) {
             s.groups = { L"Номер" };
             s.replacement = L"Название $1";
         } else {
@@ -433,12 +444,94 @@ std::vector<RenameSuggestion> SuggestPatterns(const std::vector<RenameOperation>
         }
 
         s.description = L"Группа файлов с общим заголовком. $1 — номер серии";
-        if (!key.isDirectory) s.description += L", $2 — расширение";
+        if (!isDirectory) s.description += L", $2 — расширение";
         if (clusterHasId) s.description += L". Случайный [ID] в конце удаляется автоматически";
         if (s.requiresIgnoreCase) s.description += L". Автоматически включит «Игнорировать регистр»";
         s.description += L". Замените слово «Название» своим.";
 
         addCandidate(std::move(s), PriorityRank::TitleCluster);
+    };
+
+    for (const auto& [key, members] : titleGroups) {
+        std::vector<const ParsedEntry*> numbered;
+        std::vector<const ParsedEntry*> unnumbered;
+        for (const auto* m : members) {
+            if (m->slot == SlotKind::None) unnumbered.push_back(m);
+            else numbered.push_back(m);
+        }
+
+        if (!numbered.empty()) {
+            bool allSameSlot = true;
+            bool allTrailing = true;
+            const SlotKind firstSlot = numbered.front()->slot;
+            const std::wstring firstKw = numbered.front()->keyword;
+            for (const auto* m : numbered) {
+                if (m->slot != firstSlot || m->keyword != firstKw) allSameSlot = false;
+                if (!isTrailingStyle(m->slot)) allTrailing = false;
+            }
+
+            if (allSameSlot) {
+                emitNumberedCluster(numbered, key.isDirectory, firstSlot, false);
+            } else if (allTrailing) {
+                emitNumberedCluster(numbered, key.isDirectory, SlotKind::None, true);
+            } else {
+                std::map<std::pair<SlotKind, std::wstring>, std::vector<const ParsedEntry*>> sub;
+                for (const auto* m : numbered) sub[{ m->slot, m->keyword }].push_back(m);
+                for (const auto& [sk, subMembers] : sub) {
+                    emitNumberedCluster(subMembers, key.isDirectory, sk.first, false);
+                }
+            }
+        }
+
+        if (!unnumbered.empty() && !key.isDirectory) {
+            const bool isSingle = (unnumbered.size() < 2);
+            const bool worthySingle = singleClustersAdded < 4 &&
+                (unnumbered.front()->hasTrailingId || unnumbered.front()->rawTitle.size() >= 18);
+            if (!isSingle || worthySingle) {
+                if (isSingle) ++singleClustersAdded;
+                bool hasMixedCase = false;
+                bool clusterHasId = folderHasAnyId;
+                const std::wstring firstCollapsed = CollapseSeparators(unnumbered.front()->rawTitle);
+                for (const auto* m : unnumbered) {
+                    if (CollapseSeparators(m->rawTitle) != firstCollapsed) hasMixedCase = true;
+                    if (m->hasTrailingId) clusterHasId = true;
+                }
+
+                const std::wstring titleRegex = TitleToRegex(unnumbered.front()->rawTitle);
+                const std::wstring idPart = clusterHasId ? OPT_ID_TAG : L"";
+                const std::wstring basePattern = L"^" + titleRegex + idPart + EXT_GROUP;
+                const std::wstring shortTitle = TruncateDisplay(firstCollapsed, 36);
+
+                if (unnumbered.size() == 1) {
+                    RenameSuggestion noNum;
+                    noNum.title = L"Блок: «" + shortTitle + L"» (без номера)";
+                    noNum.pattern = basePattern;
+                    noNum.replacement = L"Название$1";
+                    noNum.groups = { L"Расширение" };
+                    noNum.requiresIgnoreCase = !ignoreCase && hasMixedCase;
+                    noNum.description = L"Заменяет длинное название целиком (удобно для сборника без номера), сохраняя расширение $1 и убирая [ID]. Введите короткое имя вместо «Название».";
+                    addCandidate(std::move(noNum), PriorityRank::TitleCluster);
+
+                    RenameSuggestion ep01;
+                    ep01.title = L"Блок: «" + shortTitle + L"» (1-я серия: 01)";
+                    ep01.pattern = basePattern;
+                    ep01.replacement = L"Название 01$1";
+                    ep01.groups = { L"Расширение" };
+                    ep01.requiresIgnoreCase = !ignoreCase && hasMixedCase;
+                    ep01.description = L"Заменяет длинное название и подставляет номер первой серии 01, сохраняя расширение $1 и убирая [ID]. Введите короткое имя вместо «Название».";
+                    addCandidate(std::move(ep01), PriorityRank::TitleCluster);
+                } else {
+                    RenameSuggestion multi;
+                    multi.title = L"Блок: «" + shortTitle + L"» (счётчик)";
+                    multi.pattern = basePattern;
+                    multi.replacement = L"Название {n}$1";
+                    multi.groups = { L"Расширение" };
+                    multi.requiresIgnoreCase = !ignoreCase && hasMixedCase;
+                    multi.description = L"Заменяет длинное название на короткое со счётчиком {n}, сохраняя расширение $1 и убирая [ID].";
+                    addCandidate(std::move(multi), PriorityRank::TitleCluster);
+                }
+            }
+        }
     }
 
     // Standard season/episode and structural patterns (exclude incomplete downloads, strip optional [ID]).
@@ -473,10 +566,16 @@ std::vector<RenameSuggestion> SuggestPatterns(const std::vector<RenameOperation>
         { L"Название", L"Номер", L"Расширение" }, PriorityRank::BracketNumber);
 
     addStatic(L"Номер в скобках в начале: [14]…",
-        std::wstring(LR"(^\[([0-9]+(?:-[0-9]+)?)\]\s*(.*?))") + OPT_ID_TAG + EXT_GROUP,
+        std::wstring(LR"(^\[([0-9]+(?:-[0-9]+)?)\][ ._-]*(.*?))") + OPT_ID_TAG + EXT_GROUP,
         L"Название $1$3",
         L"$1 — номер в квадратных скобках в начале (слитно или через пробел), $3 — расширение. Автоматически убирает [ID] в конце. Замените слово «Название» своим.",
         { L"Номер", L"Название", L"Расширение" }, PriorityRank::BracketNumber);
+
+    addStatic(L"Номер в круглых скобках: … (14)",
+        std::wstring(LR"(^(.*?)[ ._-]*\(([0-9]+(?:-[0-9]+)?)\))") + OPT_ID_TAG + EXT_GROUP,
+        L"Название $2$3",
+        L"$2 — номер в круглых скобках в конце, $3 — расширение. Автоматически убирает [ID] в конце. Замените слово «Название» своим.",
+        { L"Название", L"Номер", L"Расширение" }, PriorityRank::BracketNumber);
 
     addStatic(L"Номер в конце имени",
         std::wstring(LR"(^(.*?)[ ._\-!#№]+([0-9]+))") + OPT_ID_TAG + EXT_GROUP,
@@ -527,20 +626,20 @@ std::vector<RenameSuggestion> SuggestPatterns(const std::vector<RenameOperation>
         s.pattern += L"$";
         if (!skeletonSeen.insert(s.pattern).second) continue;
         s.description = L"Общий текст остаётся в паттерне, числа становятся группами $1, $2… В замене задайте своё название; числа и расширение сохраняются.";
-        if (seenPatterns.find(s.pattern) == seenPatterns.end() && Measure(s, entries, ignoreCase) && s.matchCount >= 2) {
-            seenPatterns.insert(s.pattern);
+        if (seenPairs.find({ s.pattern, s.replacement }) == seenPairs.end() && Measure(s, entries, ignoreCase) && s.matchCount >= 2) {
+            seenPairs.insert({ s.pattern, s.replacement });
             candidates.push_back({ std::move(s), PriorityRank::InferredSkeleton, orderCounter++ });
             ++skeletonAdded;
         }
     }
 
-    addStatic(L"Убрать текст в квадратных скобках", LR"(\[[^\]\r\n]*\][ _-]*)", L"",
-        L"Удаляет квадратные скобки вместе с содержимым и разделителями сразу после них. Точки и расширение сохраняются.",
+    addStatic(L"Убрать текст в квадратных скобках", LR"([ _-]*\[[^\]\r\n]*\](?=\.)|\[[^\]\r\n]*\][ _-]*)", L"",
+        L"Удаляет квадратные скобки вместе с содержимым и прилегающим пробелом. Точки и расширение сохраняются.",
         {}, PriorityRank::GenericCleanup);
     addStatic(L"Убрать номер в начале", LR"(^[0-9]+[ ._-]+)", L"",
         L"Удаляет начальный номер и следующий разделитель. Остальная часть имени остаётся прежней.",
         {}, PriorityRank::GenericCleanup);
-    addStatic(L"Заменить разделители пробелом", LR"([ _-]+)", L" ",
+    addStatic(L"Заменить разделители пробелом", LR"([_-]+| {2,})", L" ",
         L"Заменяет подчёркивания, дефисы и повторяющиеся пробелы одним пробелом. Точки сохраняются.",
         {}, PriorityRank::GenericCleanup);
     addStatic(L"Выделить числа", LR"(([0-9]+))", L"$1",
@@ -694,6 +793,26 @@ std::vector<RenameSuggestion> SuggestReplacements(const std::wstring& pattern, b
                 addFullTemplate(L"Оставить заголовок и номер", t5,
                     L"Сохраняет исходный заголовок и номер, убирая лишние скобки и [ID].", b5, a5);
             }
+        } else if (extIdx) {
+            const std::wstring t1 = L"Название" + extTok;
+            auto [b1, a1] = makePreview(t1);
+            addFullTemplate(L"Короткое имя (без номера / сборник)", t1,
+                L"Заменяет имя целиком без номера (для сборника или одиночного ролика), сохраняя расширение.", b1, a1);
+
+            const std::wstring t2 = L"Название 01" + extTok;
+            auto [b2, a2] = makePreview(t2);
+            addFullTemplate(L"Короткое имя — 1-я серия (01)", t2,
+                L"Подставляет номер первой серии 01 и сохраняет расширение.", b2, a2);
+
+            const std::wstring t3 = L"Название 1" + extTok;
+            auto [b3, a3] = makePreview(t3);
+            addFullTemplate(L"Короткое имя — 1-я серия (1)", t3,
+                L"Подставляет номер первой серии 1 и сохраняет расширение.", b3, a3);
+
+            const std::wstring t4 = L"Название {n}" + extTok;
+            auto [b4, a4] = makePreview(t4);
+            addFullTemplate(L"Короткое имя и счётчик 1, 2…", t4,
+                L"Пронумеровать совпавшие файлы по порядку с 1.", b4, a4);
         }
     } else if (!useRegex && pattern.empty()) {
         std::wstring sampleBefore;

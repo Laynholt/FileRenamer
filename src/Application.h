@@ -9,6 +9,7 @@
 #include "PreviewTable.h"
 #include "RenamerService.h"
 #include "RenameSuggestions.h"
+#include "ToastNotification.h"
 
 #include <atomic>
 #include <memory>
@@ -142,6 +143,7 @@ private:
     bool m_statusIsError = false;
 
     PreviewTable m_previewTable;
+    ToastNotification m_toast;
     std::wstring m_previewBadgeText;
     COLORREF m_previewBadgeColor = RGB(156, 163, 175);
 

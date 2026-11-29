@@ -390,6 +390,74 @@ void ReviewFixRegressionTests() {
     }
 }
 
+void UnnumberedAndMixedFormatSuggestionTests() {
+    // 1. Single unnumbered Boosty file with [ID] gets both (без номера) and (1-я серия: 01),
+    //    no-op space replacement is not offered, and bracket cleanup leaves no dangling space.
+    {
+        Fixture f;
+        f.File(L"ИНЖЕНЕР СОЗДАЛ ЯДЕРКУ В СРЕДНЕВЕКОВЬЕ С ПОМОЩЬЮ ВЕДЬМ! [37ec10b8].mp4");
+        fs::create_directory(f.path / L"thumbnails");
+        const auto entries = f.Collect(L"", L"").operations;
+        const auto suggestions = SuggestPatterns(entries, false);
+
+        auto noNum = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
+            return s.title.find(L"Блок:") == 0 && s.exampleAfter == L"Название.mp4";
+        });
+        Require(noNum != suggestions.end(), "unnumbered title offers compilation/no-number replacement");
+
+        auto ep01 = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
+            return s.title.find(L"Блок:") == 0 && s.exampleAfter == L"Название 01.mp4";
+        });
+        Require(ep01 != suggestions.end(), "unnumbered title offers 01 first-episode replacement");
+
+        auto noopSpaces = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
+            return s.title == L"Заменить разделители пробелом";
+        });
+        Require(noopSpaces == suggestions.end(), "no-op space replacement is not offered when no _/- or double spaces exist");
+
+        auto bracket = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
+            return s.title == L"Убрать текст в квадратных скобках";
+        });
+        Require(bracket != suggestions.end(), "bracket cleanup offered");
+        Require(bracket->exampleAfter == L"ИНЖЕНЕР СОЗДАЛ ЯДЕРКУ В СРЕДНЕВЕКОВЬЕ С ПОМОЩЬЮ ВЕДЬМ!.mp4",
+                "bracket cleanup removes space before [ID] cleanly without dangling space");
+
+        // Replacement suggestions for unnumbered pattern include compilation, 01, and 1 templates.
+        const auto reps = SuggestReplacements(noNum->pattern, true, noNum->requiresIgnoreCase, entries, noNum->groups);
+        Require(std::any_of(reps.begin(), reps.end(), [](const auto& r) {
+            return r.replaceWholeField && r.exampleAfter == L"Название.mp4";
+        }), "unnumbered replacement offers Название.mp4");
+        Require(std::any_of(reps.begin(), reps.end(), [](const auto& r) {
+            return r.replaceWholeField && r.exampleAfter == L"Название 01.mp4";
+        }), "unnumbered replacement offers Название 01.mp4");
+    }
+
+    // 2. Mixed number formats ([1], (2), plain 3) for the same title cluster into ONE 3-file block.
+    {
+        Fixture f;
+        f.File(L"Перерождение героя [1] [aa11bb22].mp4");
+        f.File(L"Перерождение героя (2) [cc33dd44].mp4");
+        f.File(L"Перерождение героя 3.mp4");
+        const auto entries = f.Collect(L"", L"").operations;
+        const auto suggestions = SuggestPatterns(entries, false);
+
+        auto mixed = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
+            return s.title.find(L"Блок: «Перерождение героя»") == 0 && s.matchCount == 3;
+        });
+        Require(mixed != suggestions.end(), "mixed [1]/(2)/3 formats cluster into one 3-file block");
+        auto applied = CollectOperations(f.path.wstring(), mixed->pattern, mixed->replacement,
+                                         true, mixed->requiresIgnoreCase);
+        std::vector<std::wstring> gotNames;
+        for (const auto& op : applied.operations) gotNames.push_back(op.newName);
+        std::sort(gotNames.begin(), gotNames.end());
+        Require(gotNames.size() == 3 &&
+                gotNames[0] == L"Название 1.mp4" &&
+                gotNames[1] == L"Название 2.mp4" &&
+                gotNames[2] == L"Название 3.mp4",
+                "mixed cluster preserves numbers across brackets, parens, and plain numbers");
+    }
+}
+
 int main() {
     try {
         CounterTests();
@@ -403,6 +471,7 @@ int main() {
         SmartSuggestionTests();
         SmartReplacementTemplateTests();
         ReviewFixRegressionTests();
+        UnnumberedAndMixedFormatSuggestionTests();
         std::cout << "All renamer tests passed\n";
         return 0;
     } catch (const std::exception& error) {

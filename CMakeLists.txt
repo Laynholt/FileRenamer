@@ -22,6 +22,7 @@ set(SOURCES
     src/PreviewTable.cpp
     src/RenamerService.cpp
     src/RenameSuggestions.cpp
+    src/ToastNotification.cpp
     src/ToolTip.cpp
     src/UpdateService.cpp
     src/UiRenderer.cpp
@@ -35,6 +36,7 @@ set(HEADERS
     src/PreviewTable.h
     src/RenamerService.h
     src/RenameSuggestions.h
+    src/ToastNotification.h
     src/ToolTip.h
     src/UpdateService.h
     src/UiRenderer.h

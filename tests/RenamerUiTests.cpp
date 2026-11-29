@@ -314,6 +314,22 @@ int wmain(int argc, wchar_t** argv) {
         SendMessageW(patternEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"[invalid"));
         Wait([&] { return Text(previewTable).empty(); }, "invalid regex clears preview cleanly");
 
+        // 7. Real rename shows non-blocking animated toast (no modal MessageBox) and renames file.
+        SendMessageW(patternEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"^notes\\.txt$"));
+        SendMessageW(replacementEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"notes_renamed.txt"));
+        Wait([&] { return Text(previewTable).find(L"notes_renamed.txt") != std::wstring::npos; },
+             "rename target appears in preview");
+        SendMessageW(main, WM_COMMAND, MAKEWPARAM(1007, BN_CLICKED), reinterpret_cast<LPARAM>(control(1007)));
+        HWND toast = nullptr;
+        Wait([&] {
+            toast = FindProcessWindow(process.dwProcessId, L"FileRenamerToast");
+            return toast && IsWindowVisible(toast);
+        }, "successful rename shows animated toast notification");
+        Require(IsWindowEnabled(main) != FALSE, "toast does not disable or block main window");
+        Require(fs::exists(fixture / L"notes_renamed.txt"), "file was renamed on disk");
+        Sleep(220); // let fade-in finish before capture
+        Capture(toast, L"ui-artifacts/toast.bmp");
+
         std::cout << "All UI smoke checks passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
