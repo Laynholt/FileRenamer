@@ -13,6 +13,8 @@ struct RenameSuggestion {
     std::wstring exampleBefore;
     std::wstring exampleAfter;
     std::wstring unmatchedExample;
+    bool requiresIgnoreCase = false;
+    bool replaceWholeField = false;
 };
 
 std::vector<RenameSuggestion> SuggestPatterns(const std::vector<RenameOperation>& entries, bool ignoreCase);

@@ -99,7 +99,7 @@ void InferredPatternTests() {
     f.File(L"Иной.txt");
     auto suggestions = SuggestPatterns(f.Collect(L"", L"").operations, false);
     auto common = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
-        return s.title.find(L"Общий шаблон") == 0;
+        return s.title.find(L"Блок:") == 0 || s.title.find(L"Общий шаблон") == 0;
     });
     Require(common != suggestions.end() && common->matchCount == 2, "infer common structure and escape regex punctuation");
     auto applied = f.Collect(common->pattern.c_str(), common->replacement.c_str(), true);
@@ -225,6 +225,100 @@ void PreviewConflictTests() {
             "preview limit does not hide duplicate conflict");
 }
 
+void SmartSuggestionTests() {
+    Fixture f;
+    f.File(L"ОН ЖИВЁТ ЛУЧШУЮ ЖИЗНЬ ПОКА КЛОНЫ РАБОТАЮТ! [14] [79725d87].mp4");
+    f.File(L"ОН ЖИВЁТ ЛУЧШУЮ ЖИЗНЬ ПОКА КЛОНЫ РАБОТАЮТ! [15] [a1b2c3d4].mp4");
+    f.File(L"он живёт лучшую жизнь пока клоны работают! [16] [9f0e1d2c].mp4");
+    f.File(L"ОН ЖИВЁТ ЛУЧШУЮ ЖИЗНЬ ПОКА КЛОНЫ РАБОТАЮТ! [17].mp4");
+    f.File(L"[9]ОН СТАЛ ГЛАВОЙ ПРЕСТУПНОГО МИРА [aa11bb22].mp4");
+    f.File(L"[10]ОН СТАЛ ГЛАВОЙ ПРЕСТУПНОГО МИРА [cc33dd44].mp4");
+    f.File(L"Землю захватили монстры! 5.mp4");
+    f.File(L"Фильм [2024].mp4");
+    f.File(L"ОН ЖИВЁТ ЛУЧШУЮ ЖИЗНЬ ПОКА КЛОНЫ РАБОТАЮТ! [18] [37ec10b8].mp4.download");
+
+    const auto entries = f.Collect(L"", L"").operations;
+    const auto suggestions = SuggestPatterns(entries, false);
+    Require(!suggestions.empty(), "smart suggestions generated");
+
+    for (size_t i = 1; i < suggestions.size(); ++i) {
+        Require(suggestions[i - 1].matchCount >= suggestions[i].matchCount,
+                "suggestions are sorted from largest matchCount to smallest");
+    }
+
+    auto block1 = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
+        return s.title.find(L"Блок:") == 0 && s.matchCount == 4;
+    });
+    Require(block1 != suggestions.end(), "cluster groups 4 files despite varying hex IDs and mixed case");
+    Require(block1->requiresIgnoreCase, "mixed-case cluster flags requiresIgnoreCase");
+    auto applied1 = CollectOperations(f.path.wstring(), block1->pattern, block1->replacement,
+                                      true, block1->requiresIgnoreCase);
+    Require(applied1.totalCount == 4, "block 1 coverage agrees with CollectOperations");
+    Require(applied1.operations[0].newName == L"Название 14.mp4", "block 1 produces short name + number");
+    for (const auto& op : applied1.operations) {
+        Require(op.oldName.find(L".download") == std::wstring::npos, "block 1 excludes .mp4.download");
+    }
+
+    auto block2 = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
+        return s.title.find(L"Блок:") == 0 && s.matchCount == 2;
+    });
+    Require(block2 != suggestions.end(), "cluster groups glued leading-bracket files");
+    auto applied2 = CollectOperations(f.path.wstring(), block2->pattern, block2->replacement,
+                                      true, block2->requiresIgnoreCase);
+    Require(applied2.operations[0].newName == L"Название 9.mp4", "leading bracket extracts number cleanly");
+
+    auto idCleanup = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
+        return s.title.find(L"[ID]") != std::wstring::npos;
+    });
+    Require(idCleanup != suggestions.end(), "ID cleanup template offered");
+    auto appliedId = CollectOperations(f.path.wstring(), idCleanup->pattern, idCleanup->replacement, true, false);
+    for (const auto& op : appliedId.operations) {
+        Require(op.oldName != L"Фильм [2024].mp4", "4-digit year [2024] is not treated as video ID");
+        Require(op.oldName.find(L".download") == std::wstring::npos, "ID cleanup skips .download");
+    }
+
+    for (const auto& s : suggestions) {
+        const auto check = CollectOperations(f.path.wstring(), s.pattern, s.replacement, true, s.requiresIgnoreCase);
+        Require(check.totalCount == s.matchCount, "every suggestion matchCount agrees with CollectOperations");
+        Require(!check.operations.empty() && check.operations.front().newName == s.exampleAfter,
+                "every suggestion exampleAfter agrees with CollectOperations");
+    }
+}
+
+void SmartReplacementTemplateTests() {
+    Fixture f;
+    f.File(L"ОН ЖИВЁТ! [14] [79725d87].mp4");
+    f.File(L"ОН ЖИВЁТ! [15] [a1b2c3d4].mp4");
+    const auto entries = f.Collect(L"", L"").operations;
+    const auto patterns = SuggestPatterns(entries, false);
+    Require(!patterns.empty(), "need pattern for replacement test");
+    auto block = std::find_if(patterns.begin(), patterns.end(), [](const auto& s) {
+        return s.title.find(L"Блок:") == 0;
+    });
+    Require(block != patterns.end(), "block pattern found for replacement test");
+
+    const auto reps = SuggestReplacements(block->pattern, true, block->requiresIgnoreCase, entries, block->groups);
+    auto shortTpl = std::find_if(reps.begin(), reps.end(), [](const auto& r) {
+        return r.replaceWholeField && r.exampleAfter == L"Название 14.mp4";
+    });
+    auto bracketTpl = std::find_if(reps.begin(), reps.end(), [](const auto& r) {
+        return r.replaceWholeField && r.exampleAfter == L"Название [14].mp4";
+    });
+    auto token = std::find_if(reps.begin(), reps.end(), [](const auto& r) {
+        return !r.replaceWholeField && r.replacement == L"$1";
+    });
+    Require(shortTpl != reps.end(), "ready-to-use short template offered");
+    Require(bracketTpl != reps.end(), "ready-to-use bracketed template offered");
+    Require(token != reps.end(), "individual tokens still offered");
+    Require(std::distance(reps.begin(), shortTpl) < std::distance(reps.begin(), token),
+            "full templates appear before individual tokens");
+
+    const auto massReps = SuggestReplacements(L"", false, false, entries);
+    Require(std::any_of(massReps.begin(), massReps.end(), [](const auto& r) {
+        return r.replaceWholeField && r.replacement == L"Название {n}";
+    }), "mass mode offers ready-to-use short counter template");
+}
+
 int main() {
     try {
         CounterTests();
@@ -235,6 +329,8 @@ int main() {
         RegexCounterBoundaryTests();
         CyrillicRegexTests();
         PreviewConflictTests();
+        SmartSuggestionTests();
+        SmartReplacementTemplateTests();
         std::cout << "All renamer tests passed\n";
         return 0;
     } catch (const std::exception& error) {
