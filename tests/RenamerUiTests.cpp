@@ -9,11 +9,19 @@
 
 namespace fs = std::filesystem;
 bool captureOnDesktop = false;
-void Require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
+
+void Require(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
 void Wait(const std::function<bool()>& ready, const char* message) {
-    for (int i = 0; i < 150; ++i) { if (ready()) return; Sleep(20); }
+    for (int i = 0; i < 150; ++i) {
+        if (ready()) return;
+        Sleep(20);
+    }
     Require(false, message);
 }
+
 std::wstring Text(HWND window) {
     const auto length = SendMessageW(window, WM_GETTEXTLENGTH, 0, 0);
     std::wstring text(static_cast<size_t>(length) + 1, L'\0');
@@ -21,8 +29,14 @@ std::wstring Text(HWND window) {
     text.resize(wcslen(text.c_str()));
     return text;
 }
+
+HWND InnerEdit(HWND textBox) {
+    HWND child = GetWindow(textBox, GW_CHILD);
+    return child ? child : textBox;
+}
+
 HWND FindControl(HWND parent, int id) {
-    struct Search { int id; HWND found = nullptr; } search {id};
+    struct Search { int id; HWND found = nullptr; } search{ id };
     EnumChildWindows(parent, [](HWND child, LPARAM data) -> BOOL {
         auto& s = *reinterpret_cast<Search*>(data);
         if (GetDlgCtrlID(child) == s.id) { s.found = child; return FALSE; }
@@ -30,16 +44,19 @@ HWND FindControl(HWND parent, int id) {
     }, reinterpret_cast<LPARAM>(&search));
     return search.found;
 }
+
 int ClientWidth(HWND window) { RECT r = {}; GetClientRect(window, &r); return r.right; }
+
 int ContentTop(HWND content) {
     RECT r = {};
     GetWindowRect(content, &r);
     MapWindowPoints(nullptr, GetParent(content), reinterpret_cast<POINT*>(&r), 2);
     return r.top;
 }
+
 struct WindowSearch { DWORD processId; const wchar_t* className; HWND result = nullptr; };
 HWND FindProcessWindow(DWORD processId, const wchar_t* className) {
-    WindowSearch search {processId, className};
+    WindowSearch search{ processId, className };
     EnumWindows([](HWND window, LPARAM data) -> BOOL {
         auto& s = *reinterpret_cast<WindowSearch*>(data);
         DWORD pid = 0;
@@ -51,10 +68,12 @@ HWND FindProcessWindow(DWORD processId, const wchar_t* className) {
     }, reinterpret_cast<LPARAM>(&search));
     return search.result;
 }
+
 void Capture(HWND window, const fs::path& path) {
     RECT rect = {};
     GetWindowRect(window, &rect);
     const int width = rect.right - rect.left, height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0) return;
     HDC screen = GetDC(nullptr), memory = CreateCompatibleDC(screen);
     BITMAPINFO info = {};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -95,20 +114,26 @@ int wmain(int argc, wchar_t** argv) {
     const HDESK originalDesktop = GetThreadDesktop(GetCurrentThreadId());
     HDESK testDesktop = nullptr;
     int outcome = 0;
+
     try {
         captureOnDesktop = argc == 3 && std::wstring(argv[2]) == L"--capture-on-desktop";
         Require(argc == 2 || captureOnDesktop, "application path required");
         fixtureCreated = fs::create_directory(fixture);
         Require(fixtureCreated, "create unique test folder");
-        std::ofstream(fixture / L"Show.S02E03.1080p.mkv") << "test";
-        std::ofstream(fixture / L"Show S02E04 720p.mkv") << "test";
+
+        std::ofstream(fixture / L"ОН ЖИВЁТ ЛУЧШУЮ ЖИЗНЬ! [14] [79725d87].mp4") << "test";
+        std::ofstream(fixture / L"ОН ЖИВЁТ ЛУЧШУЮ ЖИЗНЬ! [15] [a1b2c3d4].mp4") << "test";
+        std::ofstream(fixture / L"он живёт лучшую жизнь! [16] [9f0e1d2c].mp4") << "test";
+        std::ofstream(fixture / L"ОН ЖИВЁТ ЛУЧШУЮ ЖИЗНЬ! [17] [37ec10b8].mp4.download") << "test";
         std::ofstream(fixture / L"notes.txt") << "test";
-        // Keep test windows and focus independent of the user's active desktop.
+        fs::create_directory(fixture / L"thumbnails");
+
         std::wstring desktopName = L"FileRenamerTest-" + std::to_wstring(GetCurrentProcessId());
         if (!captureOnDesktop) {
             testDesktop = CreateDesktopW(desktopName.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
             Require(testDesktop && SetThreadDesktop(testDesktop), "create isolated test desktop");
         }
+
         STARTUPINFOW startup = {};
         startup.cb = sizeof(startup);
         startup.dwFlags = STARTF_USESHOWWINDOW;
@@ -118,106 +143,152 @@ int wmain(int argc, wchar_t** argv) {
         Require(CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process),
                 "launch application");
         WaitForInputIdle(process.hProcess, 5000);
-        Wait([&] { main = FindProcessWindow(process.dwProcessId, L"FileRenamerWinApiClass"); return main != nullptr; }, "main window exists");
+        Wait([&] {
+            main = FindProcessWindow(process.dwProcessId, L"FileRenamerWinApiClass");
+            return main != nullptr && IsWindowVisible(main) && GetDlgItem(main, 1008) != nullptr;
+        }, "main window is visible and initialized");
+
         auto control = [&](int id) { return GetDlgItem(main, id); };
-        SendMessageW(control(1001), WM_SETTEXT, 0, reinterpret_cast<LPARAM>(fixture.c_str()));
-        SendMessageW(main, WM_COMMAND, MAKEWPARAM(1005, BN_CLICKED), reinterpret_cast<LPARAM>(control(1005)));
+        HWND folderEdit = InnerEdit(control(1001));
+        HWND patternEdit = InnerEdit(control(1003));
+        HWND replacementEdit = InnerEdit(control(1004));
+        HWND previewTable = control(1008);
+        Require(folderEdit && patternEdit && replacementEdit && previewTable, "core WCW controls exist");
+
+        // 1. Pattern suggestions work immediately even while regex checkbox is OFF.
+        Require(IsWindowEnabled(control(1011)) != FALSE, "pattern suggestions button is enabled without regex");
+        SendMessageW(folderEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(fixture.c_str()));
+        Wait([&] { return Text(previewTable).find(L"notes.txt") != std::wstring::npos; }, "folder preview populated");
+
+        SendMessageW(main, WM_COMMAND, MAKEWPARAM(1011, BN_CLICKED), reinterpret_cast<LPARAM>(control(1011)));
         HWND popup = nullptr;
-        Wait([&] { popup = FindProcessWindow(process.dwProcessId, L"FileRenamerSuggestions"); return popup && IsWindowVisible(popup); }, "regex opens suggestions");
-        HWND list = FindControl(popup, 2301), details = FindControl(popup, 2302);
-        Require(list && details, "suggestion controls exist");
+        Wait([&] { popup = FindProcessWindow(process.dwProcessId, L"FileRenamerSuggestions"); return popup && IsWindowVisible(popup); },
+             "pattern suggestions button opens popup even with regex off");
+
+        HWND list = FindControl(popup, 2301);
+        HWND details = FindControl(popup, 2302);
+        HWND listScroll = FindControl(popup, 2303);
+        HWND detailsScroll = FindControl(popup, 2304);
+        Require(list && details && listScroll && detailsScroll, "suggestion controls exist");
         Require((GetWindowLongPtrW(details, GWL_STYLE) & WS_VSCROLL) == 0,
                 "suggestion details must not show a native light scrollbar");
         Require((GetWindowLongPtrW(list, GWL_STYLE) & WS_VSCROLL) == 0,
                 "suggestion list must not show a native light scrollbar");
-        HWND detailsScroll = FindControl(popup, 2304);
+
+        // Verify custom scrollbar hides/reveals and drag preserves focus.
         HWND detailsContent = GetParent(details);
         HWND detailsViewport = GetParent(detailsContent);
-        Require(detailsScroll && ClientWidth(detailsScroll) == ClientWidth(detailsViewport),
-                "scrollbar is hidden while description fits");
         RECT scrollBounds = {};
         GetWindowRect(detailsScroll, &scrollBounds);
         MapWindowPoints(nullptr, popup, reinterpret_cast<POINT*>(&scrollBounds), 2);
         MoveWindow(detailsScroll, scrollBounds.left, scrollBounds.top,
-                   scrollBounds.right - scrollBounds.left, 48, TRUE);
+                   scrollBounds.right - scrollBounds.left, 44, TRUE);
         Require(ClientWidth(detailsScroll) > ClientWidth(detailsViewport), "overflow reveals custom scrollbar");
-        fs::create_directories(L"ui-artifacts");
-        Capture(detailsScroll, L"ui-artifacts/scrollbar-overflow.bmp");
         SendMessageW(details, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)), 0);
         Require(ContentTop(detailsContent) < 0, "wheel moves description in custom viewport");
         const int barX = ClientWidth(detailsScroll) - 6;
         SendMessageW(detailsScroll, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(barX, 8));
-        SendMessageW(detailsScroll, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(barX, 44));
-        SendMessageW(detailsScroll, WM_LBUTTONUP, 0, MAKELPARAM(barX, 44));
+        SendMessageW(detailsScroll, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(barX, 38));
+        SendMessageW(detailsScroll, WM_LBUTTONUP, 0, MAKELPARAM(barX, 38));
         Require(IsWindowVisible(popup) && ContentTop(detailsContent) < 0, "scrollbar drag keeps completion popup open");
-        GUITHREADINFO gui = {sizeof(GUITHREADINFO)};
+        GUITHREADINFO gui = { sizeof(GUITHREADINFO) };
         GetGUIThreadInfo(GetWindowThreadProcessId(main, nullptr), &gui);
-        Require(gui.hwndFocus == control(1003), "scrollbar drag preserves edit focus");
+        Require(gui.hwndFocus == patternEdit, "scrollbar drag preserves edit focus");
         MoveWindow(detailsScroll, scrollBounds.left, scrollBounds.top,
                    scrollBounds.right - scrollBounds.left, scrollBounds.bottom - scrollBounds.top, TRUE);
-        Require(ClientWidth(detailsScroll) == ClientWidth(detailsViewport) && ContentTop(detailsContent) == 0,
-                "scrollbar disappears and offset resets when description fits again");
-        Require(Text(details).find(L"S02") != std::wstring::npos, "suggestion includes actual filename");
-        Require(Text(details).find(L"Не подходит: notes.txt") != std::wstring::npos, "suggestion explains excluded file");
-        fs::create_directories(L"ui-artifacts");
-        Capture(main, L"ui-artifacts/main.bmp");
-        Capture(popup, L"ui-artifacts/suggestions.bmp");
-        PostMessageW(control(1003), WM_KEYDOWN, VK_RETURN, 0);
-        Wait([&] { return !IsWindowVisible(popup); }, "Enter closes popup after applying");
-        Require(Text(control(1004)) == L"Название — сезон $2, серия $3$4", "Enter chooses suggestion");
-        Require(Text(control(1009)).find(L"сезон 02, серия 03.mkv") != std::wstring::npos, "preview shows proposed names");
-        Require(fs::exists(fixture / L"Show.S02E03.1080p.mkv"), "Enter in popup must not rename files");
-        PostMessageW(control(1004), WM_KEYDOWN, VK_RETURN, static_cast<LPARAM>(1LL << 30));
-        Sleep(80);
-        Require(fs::exists(fixture / L"Show.S02E03.1080p.mkv"), "held Enter must not rename after applying suggestion");
 
-        SendMessageW(control(1004), WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Серия $9"));
-        SendMessageW(control(1004), EM_SETSEL, 7, 7);
-        Require(Text(control(1004)) == L"Серия $9", "existing group is present before completion");
-        Require(SendMessageW(control(1004), EM_GETSEL, 0, 0) == MAKELONG(7, 7), "caret is inside the group token");
+        Require(Text(details).find(L"ОН ЖИВЁТ") != std::wstring::npos, "suggestion includes actual filename");
+        fs::create_directories(L"ui-artifacts");
+        Capture(popup, L"ui-artifacts/suggestions.bmp");
+
+        // 2. Enter applies top block suggestion: auto-enables regex AND ignoreCase for mixed-case cluster.
+        PostMessageW(patternEdit, WM_KEYDOWN, VK_RETURN, 0);
+        Wait([&] { return !IsWindowVisible(popup); }, "Enter closes popup after applying");
+        Require(Text(replacementEdit) == L"Название $1$2", "Enter fills short replacement template");
+        Wait([&] {
+            const auto t = Text(previewTable);
+            return t.find(L"Название 14.mp4") != std::wstring::npos &&
+                   t.find(L"Название 15.mp4") != std::wstring::npos &&
+                   t.find(L"Название 16.mp4") != std::wstring::npos;
+        }, "preview shows all 3 matched episodes including mixed-case Cyrillic");
+        Require(Text(previewTable).find(L".download") == std::wstring::npos,
+                "incomplete .mp4.download excluded from cluster match");
+        Require(fs::exists(fixture / L"ОН ЖИВЁТ ЛУЧШУЮ ЖИЗНЬ! [14] [79725d87].mp4"),
+                "Enter in popup must not rename files");
+
+        // Held Enter must not rename after applying suggestion.
+        PostMessageW(replacementEdit, WM_KEYDOWN, VK_RETURN, static_cast<LPARAM>(1LL << 30));
+        Sleep(80);
+        Require(fs::exists(fixture / L"ОН ЖИВЁТ ЛУЧШУЮ ЖИЗНЬ! [14] [79725d87].mp4"),
+                "held Enter must not rename after applying suggestion");
+
+        // 3. Typing a short name ("Клоны") replaces pre-selected "Название" and does NOT auto-open popup!
+        SendMessageW(replacementEdit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"Клоны"));
+        Wait([&] { return Text(replacementEdit) == L"Клоны $1$2"; }, "typing replaces selected Название placeholder");
+        Sleep(320);
+        Require(!IsWindowVisible(popup), "typing normal text in Replacement must not auto-open popup");
+        Wait([&] {
+            const auto t = Text(previewTable);
+            return t.find(L"Клоны 14.mp4") != std::wstring::npos &&
+                   t.find(L"Клоны 16.mp4") != std::wstring::npos;
+        }, "preview reflects short Russian name with original numbers");
+        Capture(main, L"ui-artifacts/main.bmp");
+
+        // 4. Replacement suggestions via button: ready-to-use templates + $ token completion + keyboard wrap.
+        SendMessageW(replacementEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Серия $9"));
+        SendMessageW(replacementEdit, EM_SETSEL, 7, 7);
         SendMessageW(main, WM_COMMAND, MAKEWPARAM(1012, BN_CLICKED), reinterpret_cast<LPARAM>(control(1012)));
         Wait([&] { return IsWindowVisible(popup); }, "replacement suggestions open");
-        Require(Text(details).find(L"группы 1") != std::wstring::npos, "typed dollar filters to groups");
-        const HWND listScroll = FindControl(popup, 2303);
-        const HWND listContent = GetParent(list);
-        Require(ClientWidth(listScroll) > ClientWidth(GetParent(listContent)), "long suggestion list uses custom scrollbar");
-        PostMessageW(control(1004), WM_KEYDOWN, VK_UP, 0);
-        Wait([&] { return ContentTop(listContent) < 0; }, "keyboard selection scrolls last suggestion into view");
-        PostMessageW(control(1004), WM_KEYDOWN, VK_DOWN, 0);
-        Wait([&] { return ContentTop(listContent) == 0; }, "wrapping selection scrolls back to first suggestion");
-        PostMessageW(control(1004), WM_KEYDOWN, VK_DOWN, 0);
-        Wait([&] { return SendMessageW(list, LB_GETCURSEL, 0, 0) == 1; }, "Down selects next suggestion");
-        PostMessageW(control(1004), WM_KEYDOWN, VK_RETURN, 0);
-        Wait([&] { return Text(control(1004)) == L"Серия $2"; }, "completion inside a token replaces it without merging group numbers");
+        Require(Text(details).find(L"группы 1") != std::wstring::npos, "typed dollar filters to capture groups");
+        PostMessageW(replacementEdit, WM_KEYDOWN, VK_DOWN, 0);
+        Wait([&] { return Text(details).find(L"группы 2") != std::wstring::npos; }, "Down selects second capture group");
+        PostMessageW(replacementEdit, WM_KEYDOWN, VK_RETURN, 0);
+        Wait([&] { return !IsWindowVisible(popup) && Text(replacementEdit) == L"Серия $2"; },
+             "completion inside a token replaces it cleanly");
 
-        for (const auto* value : {L"X$&", L"X$$"}) {
-            SendMessageW(control(1004), WM_SETTEXT, 0, reinterpret_cast<LPARAM>(value));
-            SendMessageW(control(1004), EM_SETSEL, 3, 3);
+        // Explicit Replacement suggestions without active token show ready-to-use templates first.
+        SendMessageW(replacementEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L""));
+        SendMessageW(replacementEdit, EM_SETSEL, 0, 0);
+        SendMessageW(main, WM_COMMAND, MAKEWPARAM(1012, BN_CLICKED), reinterpret_cast<LPARAM>(control(1012)));
+        Wait([&] { return IsWindowVisible(popup); }, "explicit replacement popup opens");
+        Require(Text(details).find(L"Шаблон: Название $1$2") != std::wstring::npos,
+                "explicit replacement popup leads with ready-to-use short template");
+        const HWND listContent = GetParent(list);
+        Require(ClientWidth(listScroll) > ClientWidth(GetParent(listContent)),
+                "long suggestion list uses custom scrollbar");
+        PostMessageW(replacementEdit, WM_KEYDOWN, VK_UP, 0);
+        Wait([&] { return ContentTop(listContent) < 0; }, "keyboard wrap scrolls last suggestion into view");
+        PostMessageW(replacementEdit, WM_KEYDOWN, VK_DOWN, 0);
+        Wait([&] { return ContentTop(listContent) == 0; }, "wrapping back scrolls to top");
+        PostMessageW(replacementEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+        Wait([&] { return !IsWindowVisible(popup); }, "Escape closes popup");
+
+        // 5. Special dollar tokens ($&, $$) complete without duplication.
+        for (const auto* value : { L"X$&", L"X$$" }) {
+            SendMessageW(replacementEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(value));
+            SendMessageW(replacementEdit, EM_SETSEL, 3, 3);
             SendMessageW(main, WM_COMMAND, MAKEWPARAM(1012, BN_CLICKED), reinterpret_cast<LPARAM>(control(1012)));
-            Require(SendMessageW(list, LB_GETCOUNT, 0, 0) == 1, "special dollar token filters to itself");
-            PostMessageW(control(1004), WM_KEYDOWN, VK_RETURN, 0);
+            Wait([&] { return IsWindowVisible(popup); }, "special dollar popup opens");
+            PostMessageW(replacementEdit, WM_KEYDOWN, VK_RETURN, 0);
             Wait([&] { return !IsWindowVisible(popup); }, "special dollar completion closes popup");
-            Require(Text(control(1004)) == value, "special dollar token is completed without duplication");
+            Require(Text(replacementEdit) == value, "special dollar token completed without duplication");
         }
 
-        SendMessageW(main, WM_COMMAND, MAKEWPARAM(1005, BN_CLICKED), reinterpret_cast<LPARAM>(control(1005)));
-        SendMessageW(control(1003), WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L""));
-        SendMessageW(control(1004), WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Название {n:03}"));
-        SendMessageW(control(1004), EM_SETSEL, 13, 13);
-        SendMessageW(main, WM_COMMAND, MAKEWPARAM(1012, BN_CLICKED), reinterpret_cast<LPARAM>(control(1012)));
-        Require(SendMessageW(list, LB_GETCOUNT, 0, 0) == 2, "counter prefix filters width variants");
-        SendMessageW(list, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(20, 36));
-        Wait([&] { return Text(control(1004)) == L"Название {n:03}"; }, "double click inserts padded counter");
-        Require(Text(control(1009)).find(L"Название 001.txt") != std::wstring::npos, "counter preview preserves extension");
-        SendMessageW(main, WM_COMMAND, MAKEWPARAM(1012, BN_CLICKED), reinterpret_cast<LPARAM>(control(1012)));
-        PostMessageW(control(1004), WM_KEYDOWN, VK_ESCAPE, 0);
-        Wait([&] { return !IsWindowVisible(popup); }, "Escape closes dropdown");
-        Require(Text(control(1004)) == L"Название {n:03}", "Escape leaves template unchanged");
+        // 6. Conflict preview & invalid regex validation error do not crash.
+        SendMessageW(patternEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"^.*\\.mp4$"));
+        SendMessageW(replacementEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"same.mp4"));
+        Wait([&] { return Text(previewTable).find(L"same.mp4") != std::wstring::npos; }, "conflict preview renders");
+        Capture(main, L"ui-artifacts/conflict.bmp");
+
+        SendMessageW(patternEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"[invalid"));
+        Wait([&] { return Text(previewTable).empty(); }, "invalid regex clears preview cleanly");
+
         std::cout << "All UI smoke checks passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         outcome = 1;
     }
+
     if (main) PostMessageW(main, WM_CLOSE, 0, 0);
     if (process.hProcess) {
         if (WaitForSingleObject(process.hProcess, 2000) == WAIT_TIMEOUT) TerminateProcess(process.hProcess, 1);

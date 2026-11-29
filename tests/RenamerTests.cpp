@@ -241,10 +241,29 @@ void SmartSuggestionTests() {
     const auto suggestions = SuggestPatterns(entries, false);
     Require(!suggestions.empty(), "smart suggestions generated");
 
-    for (size_t i = 1; i < suggestions.size(); ++i) {
-        Require(suggestions[i - 1].matchCount >= suggestions[i].matchCount,
-                "suggestions are sorted from largest matchCount to smallest");
+    // Primary suggestions (blocks, structural patterns) are sorted descending by matchCount
+    // and appear before generic character-level cleanups.
+    auto isGeneric = [](const RenameSuggestion& s) {
+        return s.title == L"Убрать текст в квадратных скобках" ||
+               s.title == L"Убрать номер в начале" ||
+               s.title == L"Заменить разделители пробелом" ||
+               s.title == L"Выделить числа";
+    };
+    bool seenGeneric = false;
+    for (size_t i = 0; i < suggestions.size(); ++i) {
+        const bool curGen = isGeneric(suggestions[i]);
+        if (curGen) {
+            seenGeneric = true;
+        } else {
+            Require(!seenGeneric, "primary episode/block suggestions appear before generic cleanups");
+            if (i > 0 && !isGeneric(suggestions[i - 1])) {
+                Require(suggestions[i - 1].matchCount >= suggestions[i].matchCount,
+                        "primary suggestions are sorted from largest matchCount to smallest");
+            }
+        }
     }
+    Require(suggestions.front().title.find(L"Блок:") == 0 || suggestions.front().matchCount >= 4,
+            "largest real episode group leads suggestions");
 
     auto block1 = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
         return s.title.find(L"Блок:") == 0 && s.matchCount == 4;

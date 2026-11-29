@@ -429,17 +429,13 @@ LRESULT CALLBACK Application::SuggestionWindowProc(HWND window, UINT message, WP
             HDC hdc = BeginPaint(window, &ps);
             RECT rc = {};
             GetClientRect(window, &rc);
-
             HBRUSH bgBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::CardBg));
             FillRect(hdc, &rc, bgBrush);
             DeleteObject(bgBrush);
-
-            // Details container subtle inset fill.
             RECT detailsBg = { 8, 208, rc.right - 8, rc.bottom - 8 };
             HBRUSH detBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::InputBg));
             FillRect(hdc, &detailsBg, detBrush);
             DeleteObject(detBrush);
-
             HPEN borderPen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::InputBorder));
             HGDIOBJ oldPen = SelectObject(hdc, borderPen);
             HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
@@ -449,8 +445,30 @@ LRESULT CALLBACK Application::SuggestionWindowProc(HWND window, UINT message, WP
             SelectObject(hdc, oldBrush);
             SelectObject(hdc, oldPen);
             DeleteObject(borderPen);
-
             EndPaint(window, &ps);
+            return 0;
+        }
+    case WM_PRINTCLIENT:
+        {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            RECT rc = {};
+            GetClientRect(window, &rc);
+            HBRUSH bgBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::CardBg));
+            FillRect(hdc, &rc, bgBrush);
+            DeleteObject(bgBrush);
+            RECT detailsBg = { 8, 208, rc.right - 8, rc.bottom - 8 };
+            HBRUSH detBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::InputBg));
+            FillRect(hdc, &detailsBg, detBrush);
+            DeleteObject(detBrush);
+            HPEN borderPen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::InputBorder));
+            HGDIOBJ oldPen = SelectObject(hdc, borderPen);
+            HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, 0, 0, rc.right, rc.bottom);
+            MoveToEx(hdc, 10, 206, nullptr);
+            LineTo(hdc, rc.right - 10, 206);
+            SelectObject(hdc, oldBrush);
+            SelectObject(hdc, oldPen);
+            DeleteObject(borderPen);
             return 0;
         }
     case WM_CTLCOLOREDIT:
@@ -515,27 +533,30 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
             return 0;
         }
         break;
+    case WM_PRINTCLIENT:
     case WM_PAINT:
         {
             PAINTSTRUCT ps = {};
-            HDC hdc = BeginPaint(window, &ps);
+            const bool isPrint = (message == WM_PRINTCLIENT);
+            HDC hdc = isPrint ? reinterpret_cast<HDC>(wParam) : BeginPaint(window, &ps);
             RECT rc = {};
             GetClientRect(window, &rc);
+            const RECT dirty = isPrint ? rc : ps.rcPaint;
             const int width = rc.right - rc.left;
-            const int dirtyW = ps.rcPaint.right - ps.rcPaint.left;
-            const int dirtyH = ps.rcPaint.bottom - ps.rcPaint.top;
+            const int dirtyW = dirty.right - dirty.left;
+            const int dirtyH = dirty.bottom - dirty.top;
             if (width <= 0 || dirtyW <= 0 || dirtyH <= 0) {
-                EndPaint(window, &ps);
+                if (!isPrint) EndPaint(window, &ps);
                 return 0;
             }
 
             HDC memDC = CreateCompatibleDC(hdc);
             HBITMAP bmp = CreateCompatibleBitmap(hdc, dirtyW, dirtyH);
             HGDIOBJ oldBmp = SelectObject(memDC, bmp);
-            SetViewportOrgEx(memDC, -ps.rcPaint.left, -ps.rcPaint.top, nullptr);
+            SetViewportOrgEx(memDC, -dirty.left, -dirty.top, nullptr);
 
             HBRUSH bgBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::CardBg));
-            FillRect(memDC, &ps.rcPaint, bgBrush);
+            FillRect(memDC, &dirty, bgBrush);
             DeleteObject(bgBrush);
 
             SetBkMode(memDC, TRANSPARENT);
@@ -549,12 +570,14 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
             } else {
                 const int itemH = SuggestionItemHeightPx(window);
                 const int count = static_cast<int>(app->m_suggestions.size());
-                const int firstRow = (std::max)(0, static_cast<int>(ps.rcPaint.top) / itemH);
-                const int lastRow = (std::min)(count - 1, static_cast<int>(ps.rcPaint.bottom) / itemH);
+                const int firstRow = (std::max)(0, static_cast<int>(dirty.top) / itemH);
+                const int lastRow = (std::min)(count - 1, static_cast<int>(dirty.bottom) / itemH);
                 const bool patterns = (app->m_suggestionTarget == app->m_hPatternEdit);
 
                 Gdiplus::Graphics g(memDC);
                 g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                g.TranslateTransform(static_cast<Gdiplus::REAL>(-dirty.left),
+                                     static_cast<Gdiplus::REAL>(-dirty.top));
                 HPEN hairlinePen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::RowHairline));
 
                 for (int row = firstRow; row <= lastRow; ++row) {
@@ -625,11 +648,11 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
             }
 
             SetViewportOrgEx(memDC, 0, 0, nullptr);
-            BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top, dirtyW, dirtyH, memDC, 0, 0, SRCCOPY);
+            BitBlt(hdc, dirty.left, dirty.top, dirtyW, dirtyH, memDC, 0, 0, SRCCOPY);
             SelectObject(memDC, oldBmp);
             DeleteObject(bmp);
             DeleteDC(memDC);
-            EndPaint(window, &ps);
+            if (!isPrint) EndPaint(window, &ps);
             return 0;
         }
     }

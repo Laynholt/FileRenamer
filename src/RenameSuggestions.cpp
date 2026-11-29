@@ -545,8 +545,15 @@ std::vector<RenameSuggestion> SuggestPatterns(const std::vector<RenameOperation>
         L"Каждая последовательность цифр — группа $1. По умолчанию оставляет числа; измените замену, чтобы их заменить или удалить.",
         { L"Число" }, PriorityRank::GenericCleanup);
 
-    // Sort globally from largest matchCount to smallest, breaking ties by specificity rank.
+    // Sort primary rename patterns (blocks, episodes, ID cleanup) by matchCount DESC first,
+    // keeping generic character-level cleanups (spaces/digits/brackets) below them so they
+    // never bury real episode blocks.
     std::stable_sort(candidates.begin(), candidates.end(), [](const RankedSuggestion& a, const RankedSuggestion& b) {
+        const bool aGeneric = (a.rank == PriorityRank::GenericCleanup);
+        const bool bGeneric = (b.rank == PriorityRank::GenericCleanup);
+        if (aGeneric != bGeneric) {
+            return !aGeneric;
+        }
         if (a.suggestion.matchCount != b.suggestion.matchCount) {
             return a.suggestion.matchCount > b.suggestion.matchCount;
         }

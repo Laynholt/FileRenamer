@@ -266,6 +266,9 @@ LRESULT PreviewTable::HandleContainerMessage(UINT message, WPARAM wParam, LPARAM
         EndPaint(m_hwnd, &ps);
         return 0;
     }
+    case WM_PRINTCLIENT:
+        PaintContainer(reinterpret_cast<HDC>(wParam));
+        return 0;
     case WM_GETTEXTLENGTH:
         return static_cast<LRESULT>(BuildSummaryText().size());
     case WM_GETTEXT: {
@@ -359,6 +362,12 @@ LRESULT PreviewTable::HandleContentMessage(UINT message, WPARAM wParam, LPARAM l
         HDC hdc = BeginPaint(m_contentWindow, &ps);
         PaintContent(hdc, ps.rcPaint);
         EndPaint(m_contentWindow, &ps);
+        return 0;
+    }
+    case WM_PRINTCLIENT: {
+        RECT rc = {};
+        GetClientRect(m_contentWindow, &rc);
+        PaintContent(reinterpret_cast<HDC>(wParam), rc);
         return 0;
     }
     case WM_MOUSEMOVE: {
@@ -477,6 +486,8 @@ void PreviewTable::PaintContent(HDC hdc, const RECT& dirtyRect) {
 
     Gdiplus::Graphics g(memDC);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.TranslateTransform(static_cast<Gdiplus::REAL>(-dirtyRect.left),
+                         static_cast<Gdiplus::REAL>(-dirtyRect.top));
 
     for (int row = firstRow; row <= lastRow; ++row) {
         const int y = row * rowH;
