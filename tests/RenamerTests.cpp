@@ -338,6 +338,58 @@ void SmartReplacementTemplateTests() {
     }), "mass mode offers ready-to-use short counter template");
 }
 
+void ReviewFixRegressionTests() {
+    // 1. Uppercase and mixed-case episode keywords (ЧАСТЬ / Часть + часть) must cluster cleanly.
+    {
+        Fixture f;
+        f.File(L"БЕРСЕРК ЧАСТЬ 1.mp4");
+        f.File(L"БЕРСЕРК ЧАСТЬ 2.mp4");
+        f.File(L"Аниме Часть 1.mp4");
+        f.File(L"Аниме часть 2.mp4");
+        const auto suggestions = SuggestPatterns(f.Collect(L"", L"").operations, false);
+        auto berserk = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
+            return s.title.find(L"Блок: «БЕРСЕРК»") == 0 && s.matchCount == 2;
+        });
+        Require(berserk != suggestions.end(), "uppercase keyword cluster (БЕРСЕРК ЧАСТЬ) is detected");
+        auto anime = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
+            return s.title.find(L"Блок: «Аниме»") == 0 && s.matchCount == 2 && s.requiresIgnoreCase;
+        });
+        Require(anime != suggestions.end(), "mixed-case keyword cluster (Часть/часть) sets requiresIgnoreCase");
+    }
+
+    // 2. Leading/trailing brackets with '-' or '_' separators must not fall out of their cluster.
+    {
+        Fixture f;
+        f.File(L"[9]-Show.mp4");
+        f.File(L"[10]-Show.mp4");
+        f.File(L"Series [1].mp4");
+        f.File(L"Series_[2].mp4");
+        const auto suggestions = SuggestPatterns(f.Collect(L"", L"").operations, false);
+        auto lead = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
+            return s.title.find(L"Блок: «Show»") == 0 && s.matchCount == 2;
+        });
+        Require(lead != suggestions.end(), "leading bracket with dash separator clusters cleanly");
+        auto trail = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
+            return s.title.find(L"Блок: «Series»") == 0 && s.matchCount == 2;
+        });
+        Require(trail != suggestions.end(), "trailing bracket with space/underscore separator clusters cleanly");
+    }
+
+    // 3. Bracket cleanup must preserve the dot before file extension on Boosty [ID].mp4 files.
+    {
+        Fixture f;
+        f.File(L"Заголовок [14] [79725d87].mp4");
+        const auto suggestions = SuggestPatterns(f.Collect(L"", L"").operations, false);
+        auto bracket = std::find_if(suggestions.begin(), suggestions.end(), [](const auto& s) {
+            return s.title == L"Убрать текст в квадратных скобках";
+        });
+        Require(bracket != suggestions.end(), "bracket cleanup exists");
+        Require(bracket->exampleAfter.size() >= 4 &&
+                bracket->exampleAfter.substr(bracket->exampleAfter.size() - 4) == L".mp4",
+                "bracket cleanup preserves file extension dot");
+    }
+}
+
 int main() {
     try {
         CounterTests();
@@ -350,6 +402,7 @@ int main() {
         PreviewConflictTests();
         SmartSuggestionTests();
         SmartReplacementTemplateTests();
+        ReviewFixRegressionTests();
         std::cout << "All renamer tests passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -152,6 +152,7 @@ struct ParsedEntry {
     SlotKind slot = SlotKind::None;
     std::wstring rawTitle;
     std::wstring normalizedTitle;
+    std::wstring rawKeyword;
     std::wstring keyword;
     std::wstring extension;
 };
@@ -207,8 +208,7 @@ ParsedEntry ParseEntry(const RenameOperation& entry, size_t index) {
             const std::wstring inner = stem.substr(open + 1, stem.size() - open - 2);
             bool isRange = false;
             if (IsNumberOrRange(inner, &isRange)) {
-                std::wstring title = stem.substr(0, open);
-                while (!title.empty() && std::iswspace(title.back())) title.pop_back();
+                std::wstring title = TrimTrailingSeparators(stem.substr(0, open));
                 if (!title.empty()) {
                     parsed.slot = SlotKind::TrailingBracket;
                     parsed.hasRange = isRange;
@@ -234,6 +234,7 @@ ParsedEntry ParseEntry(const RenameOperation& entry, size_t index) {
             if (!title.empty()) {
                 parsed.slot = SlotKind::KeywordNumber;
                 parsed.hasRange = num.find(L'-') != std::wstring::npos;
+                parsed.rawKeyword = kw;
                 parsed.keyword = ToLowerCopy(kw);
                 parsed.rawTitle = title;
                 parsed.normalizedTitle = ToLowerCopy(CollapseSeparators(title));
@@ -388,6 +389,7 @@ std::vector<RenameSuggestion> SuggestPatterns(const std::vector<RenameOperation>
         const std::wstring firstCollapsed = CollapseSeparators(members.front()->rawTitle);
         for (const auto* m : members) {
             if (CollapseSeparators(m->rawTitle) != firstCollapsed) hasMixedCase = true;
+            if (m->rawKeyword != members.front()->rawKeyword) hasMixedCase = true;
             if (m->hasRange) hasRange = true;
             if (m->hasTrailingId) clusterHasId = true;
         }
@@ -403,13 +405,13 @@ std::vector<RenameSuggestion> SuggestPatterns(const std::vector<RenameOperation>
 
         switch (key.slot) {
         case SlotKind::LeadingBracket:
-            s.pattern = L"^\\[" + numGroup + L"\\]\\s*" + titleRegex + idPart + extPart;
+            s.pattern = L"^\\[" + numGroup + L"\\][ ._-]*" + titleRegex + idPart + extPart;
             break;
         case SlotKind::TrailingBracket:
-            s.pattern = L"^" + titleRegex + L"\\s*\\[" + numGroup + L"\\]" + idPart + extPart;
+            s.pattern = L"^" + titleRegex + L"[ ._-]*\\[" + numGroup + L"\\]" + idPart + extPart;
             break;
         case SlotKind::KeywordNumber:
-            s.pattern = L"^" + titleRegex + L"[ ._\\-!,:]+(?:" + EscapeRegex(key.keyword) +
+            s.pattern = L"^" + titleRegex + L"[ ._\\-!,:]+(?:" + EscapeRegex(members.front()->rawKeyword) +
                         L")\\s*[#№]?\\s*" + numGroup + idPart + extPart;
             break;
         case SlotKind::TrailingParens:
@@ -532,8 +534,8 @@ std::vector<RenameSuggestion> SuggestPatterns(const std::vector<RenameOperation>
         }
     }
 
-    addStatic(L"Убрать текст в квадратных скобках", LR"(\[[^\]\r\n]*\][ ._-]*)", L"",
-        L"Удаляет квадратные скобки вместе с содержимым и разделителями сразу после них. Шаблон замены пустой.",
+    addStatic(L"Убрать текст в квадратных скобках", LR"(\[[^\]\r\n]*\][ _-]*)", L"",
+        L"Удаляет квадратные скобки вместе с содержимым и разделителями сразу после них. Точки и расширение сохраняются.",
         {}, PriorityRank::GenericCleanup);
     addStatic(L"Убрать номер в начале", LR"(^[0-9]+[ ._-]+)", L"",
         L"Удаляет начальный номер и следующий разделитель. Остальная часть имени остаётся прежней.",

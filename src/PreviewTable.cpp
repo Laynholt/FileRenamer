@@ -484,12 +484,13 @@ void PreviewTable::PaintContent(HDC hdc, const RECT& dirtyRect) {
     HFONT ui = m_uiFont ? m_uiFont : mono;
     SetBkMode(memDC, TRANSPARENT);
 
-    Gdiplus::Graphics g(memDC);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    g.TranslateTransform(static_cast<Gdiplus::REAL>(-dirtyRect.left),
-                         static_cast<Gdiplus::REAL>(-dirtyRect.top));
+    {
+        Gdiplus::Graphics g(memDC);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.TranslateTransform(static_cast<Gdiplus::REAL>(-dirtyRect.left),
+                             static_cast<Gdiplus::REAL>(-dirtyRect.top));
 
-    for (int row = firstRow; row <= lastRow; ++row) {
+        for (int row = firstRow; row <= lastRow; ++row) {
         const int y = row * rowH;
         RECT rowRc = { 0, y, width, y + rowH };
 
@@ -573,6 +574,7 @@ void PreviewTable::PaintContent(HDC hdc, const RECT& dirtyRect) {
         RECT rightRc = { midX + arrowHalf, y, (std::max)(midX + arrowHalf + 20, rightLimit), y + rowH };
         const std::wstring newDisplay = op.newName + dirSuffix;
         DrawTextW(memDC, newDisplay.c_str(), -1, &rightRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
     }
 
     DeleteObject(hairlinePen);

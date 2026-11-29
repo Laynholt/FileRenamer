@@ -574,11 +574,12 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
                 const int lastRow = (std::min)(count - 1, static_cast<int>(dirty.bottom) / itemH);
                 const bool patterns = (app->m_suggestionTarget == app->m_hPatternEdit);
 
-                Gdiplus::Graphics g(memDC);
-                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                g.TranslateTransform(static_cast<Gdiplus::REAL>(-dirty.left),
-                                     static_cast<Gdiplus::REAL>(-dirty.top));
-                HPEN hairlinePen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::RowHairline));
+                {
+                    Gdiplus::Graphics g(memDC);
+                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    g.TranslateTransform(static_cast<Gdiplus::REAL>(-dirty.left),
+                                         static_cast<Gdiplus::REAL>(-dirty.top));
+                    HPEN hairlinePen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::RowHairline));
 
                 for (int row = firstRow; row <= lastRow; ++row) {
                     const auto& s = app->m_suggestions[static_cast<size_t>(row)];
@@ -645,6 +646,7 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
                 }
 
                 DeleteObject(hairlinePen);
+                }
             }
 
             SetViewportOrgEx(memDC, 0, 0, nullptr);
