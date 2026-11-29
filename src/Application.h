@@ -6,11 +6,11 @@
 
 #include <windows.h>
 
+#include "PreviewTable.h"
 #include "RenamerService.h"
 #include "RenameSuggestions.h"
 
 #include <atomic>
-#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -43,24 +43,25 @@ private:
     static LRESULT CALLBACK TextEditSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
 
     void CreateControls();
-    void CreateHelpMenu();
     void OnResize(int width, int height);
     void OnPaint();
-    void OnCommand(UINT controlId, UINT notifyCode);
+    void OnCommand(UINT controlId, UINT notifyCode, HWND sourceControl);
     void OnMenuCommand(UINT menuId);
 
     void UpdatePreview();
     void RenameFiles();
 
     void ScheduleSuggestions();
-    void ShowSuggestions(HWND target);
+    void ShowSuggestions(HWND target, bool explicitTrigger = false);
     void HideSuggestions();
     void UpdateSuggestionDetails();
     void LayoutSuggestionDetails();
     void ApplySuggestion();
     bool HandleSuggestionKey(WPARAM key);
+    void SelectSuggestionIndex(int index);
     static LRESULT CALLBACK SuggestionWindowProc(HWND, UINT, WPARAM, LPARAM);
-    static LRESULT CALLBACK SuggestionListProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+    static LRESULT CALLBACK SuggestionListProc(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK SuggestionDetailsProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
     static LRESULT CALLBACK SuggestionScrollProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 
     void SelectFolder();
@@ -75,7 +76,6 @@ private:
 
     bool RegisterInfoWindowClass();
     bool RegisterMessageWindowClass();
-    void ShowHelpMenu();
     void ShowHotkeysWindow();
     void ShowAboutWindow();
     void CreateOrActivateInfoWindow(InfoWindowKind kind, HWND& targetHandle, const wchar_t* title, const std::wstring& bodyText);
@@ -94,30 +94,31 @@ private:
     static LRESULT CALLBACK InfoWindowProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK MessageWindowProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
 
+    HWND GetInnerEdit(HWND textBox) const;
+    HWND ResolveTextBox(HWND control) const;
+    void FocusTextBox(HWND textBox);
+    void SetUseRegex(bool enabled);
+    void SetIgnoreCase(bool enabled);
+
     std::wstring GetEditText(HWND control) const;
     void SetEditText(HWND control, const std::wstring& text);
     void SetStatusText(const std::wstring& text);
-    bool HandlePreviewMouseWheel(WPARAM wParam, LPARAM lParam);
 
-    void UpdateHoverState(POINT clientPoint);
-    bool IsPointInControl(HWND control, POINT clientPoint) const;
+    HINSTANCE m_hInstance = nullptr;
+    HWND m_hWnd = nullptr;
 
-    static std::wstring JoinLines(const std::vector<std::wstring>& lines);
+    HWND m_hFolderLabel = nullptr;
+    HWND m_hFolderEdit = nullptr;
+    HWND m_hBrowseButton = nullptr;
 
-    HINSTANCE m_hInstance;
-    HWND m_hWnd;
+    HWND m_hPatternLabel = nullptr;
+    HWND m_hPatternEdit = nullptr;
 
-    HWND m_hFolderLabel;
-    HWND m_hFolderEdit;
-    HWND m_hBrowseButton;
-
-    HWND m_hPatternLabel;
-    HWND m_hPatternEdit;
-
-    HWND m_hReplacementLabel;
-    HWND m_hReplacementEdit;
+    HWND m_hReplacementLabel = nullptr;
+    HWND m_hReplacementEdit = nullptr;
     HWND m_hPatternSuggestionsButton = nullptr;
     HWND m_hReplacementSuggestionsButton = nullptr;
+
     HWND m_hSuggestionWindow = nullptr;
     HWND m_hSuggestionList = nullptr;
     HWND m_hSuggestionDetails = nullptr;
@@ -127,41 +128,42 @@ private:
     HWND m_suggestionTarget = nullptr;
     bool m_applyingSuggestion = false;
     std::vector<RenamerCore::RenameSuggestion> m_suggestions;
+    int m_selectedSuggestion = 0;
+    int m_hoveredSuggestion = -1;
     std::wstring m_groupLabelPattern;
     std::vector<std::wstring> m_groupLabels;
 
-    HWND m_hRegexCheckbox;
-    HWND m_hIgnoreCaseCheckbox;
-    HWND m_hRenameButton;
-    HWND m_hHelpButton;
+    HWND m_hRegexCheckbox = nullptr;
+    HWND m_hIgnoreCaseCheckbox = nullptr;
+    HWND m_hRenameButton = nullptr;
+    HWND m_hHelpButton = nullptr;
 
-    HWND m_hStatusLabel;
+    HWND m_hStatusLabel = nullptr;
+    bool m_statusIsError = false;
 
-    HWND m_hCurrentLabel;
-    HWND m_hResultLabel;
-    HWND m_hCurrentPreview;
-    HWND m_hResultPreview;
-    HWND m_hHotkeysWindow;
-    HWND m_hAboutWindow;
-    HMENU m_hHelpMenu;
+    PreviewTable m_previewTable;
+    std::wstring m_previewBadgeText;
+    COLORREF m_previewBadgeColor = RGB(156, 163, 175);
 
-    HBRUSH m_hBackgroundBrush;
-    HBRUSH m_hCardBrush;
+    HWND m_hHotkeysWindow = nullptr;
+    HWND m_hAboutWindow = nullptr;
 
-    HFONT m_hFont;
-    HFONT m_hMonoFont;
+    HBRUSH m_hBackgroundBrush = nullptr;
+    HBRUSH m_hCardBrush = nullptr;
 
-    ULONG_PTR m_gdiplusToken;
-    bool m_comInitialized;
-    bool m_useRegex;
-    bool m_ignoreCase;
-    bool m_infoWindowClassRegistered;
-    bool m_messageWindowClassRegistered;
-    bool m_updateBusy;
+    HFONT m_hFont = nullptr;
+    HFONT m_hMonoFont = nullptr;
+    HFONT m_hBoldFont = nullptr;
+    HFONT m_hSmallFont = nullptr;
 
-    HWND m_hoveredControl;
-    HWND m_pressedControl;
-    std::map<HWND, float> m_buttonHoverAlpha;
+    ULONG_PTR m_gdiplusToken = 0;
+    bool m_comInitialized = false;
+    bool m_useRegex = false;
+    bool m_ignoreCase = false;
+    bool m_infoWindowClassRegistered = false;
+    bool m_messageWindowClassRegistered = false;
+    bool m_updateBusy = false;
+
     std::unique_ptr<ToolTip> m_tooltil;
 
     std::wstring m_lastExplorerFolder;

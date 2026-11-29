@@ -1,18 +1,26 @@
 #include "Application.h"
+
+#include "AppTheme.h"
+
 #include <commctrl.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <windowsx.h>
-#include <algorithm>
 #include <wcw/Controls.h>
-#include <wcw/Runtime.h>
 #include <wcw/Geometry.h>
+#include <wcw/Runtime.h>
+
+#include <algorithm>
 
 namespace {
 constexpr wchar_t SUGGESTION_CLASS[] = L"FileRenamerSuggestions";
+constexpr wchar_t SUGGESTION_LIST_CLASS[] = L"FileRenamerSuggestionList";
 constexpr int LIST_ID = 2301;
 constexpr int DETAILS_ID = 2302;
 constexpr int LIST_SCROLL_ID = 2303;
 constexpr int DETAILS_SCROLL_ID = 2304;
-constexpr float SCROLLBAR_WIDTH_DIP = 12;
+constexpr float SCROLLBAR_WIDTH_DIP = 12.0f;
+constexpr float ITEM_HEIGHT_DIP = 46.0f;
 
 // Complete a partially typed token, but never replace unrelated text or a
 // selection. Used both for filtering the list and for inserting its choice.
@@ -57,181 +65,243 @@ DWORD TokenEnd(const std::wstring& text, DWORD start, DWORD caret) {
     }
     return static_cast<DWORD>(end);
 }
+
+int SuggestionItemHeightPx(HWND hwnd) {
+    const unsigned dpi = hwnd ? GetDpiForWindow(hwnd) : USER_DEFAULT_SCREEN_DPI;
+    return (std::max)(38, wcw::DipToPx(ITEM_HEIGHT_DIP, dpi));
+}
+
+void DrawRoundedPill(Gdiplus::Graphics& g, float x, float y, float w, float h, float r, wcw::Color fill) {
+    Gdiplus::GraphicsPath path;
+    const float d = r * 2.0f;
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+    Gdiplus::SolidBrush brush(AppTheme::ToGdiPlus(fill));
+    g.FillPath(&brush, &path);
+}
 } // namespace
 
 void Application::ScheduleSuggestions() {
     if (m_applyingSuggestion) return;
-    const HWND focus = GetFocus();
-    if ((focus == m_hPatternEdit && m_useRegex) || focus == m_hReplacementEdit) {
+    const HWND focusBox = ResolveTextBox(GetFocus());
+    if (focusBox == m_hPatternEdit && m_useRegex) {
         SetTimer(m_hWnd, SUGGESTION_TIMER_ID, 220, nullptr);
-    } else {
-        HideSuggestions();
+        return;
     }
+    if (focusBox == m_hReplacementEdit) {
+        HWND edit = GetInnerEdit(m_hReplacementEdit);
+        DWORD start = 0, end = 0;
+        SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+        const auto text = GetEditText(m_hReplacementEdit);
+        if (TokenStart(text, start, end) < start) {
+            SetTimer(m_hWnd, SUGGESTION_TIMER_ID, 220, nullptr);
+            return;
+        }
+    }
+    HideSuggestions();
 }
 
 void Application::HideSuggestions() {
     if (m_hWnd) KillTimer(m_hWnd, SUGGESTION_TIMER_ID);
     if (m_hSuggestionWindow) ShowWindow(m_hSuggestionWindow, SW_HIDE);
     m_suggestionTarget = nullptr;
+    m_hoveredSuggestion = -1;
 }
 
-void Application::ShowSuggestions(HWND target) {
+void Application::SelectSuggestionIndex(int index) {
+    if (m_suggestions.empty()) {
+        m_selectedSuggestion = -1;
+    } else {
+        const int count = static_cast<int>(m_suggestions.size());
+        m_selectedSuggestion = ((index % count) + count) % count;
+    }
+    if (m_hSuggestionList) InvalidateRect(m_hSuggestionList, nullptr, FALSE);
+    UpdateSuggestionDetails();
+}
+
+void Application::ShowSuggestions(HWND target, bool explicitTrigger) {
     KillTimer(m_hWnd, SUGGESTION_TIMER_ID);
-    if (m_applyingSuggestion || (target != m_hPatternEdit && target != m_hReplacementEdit) ||
-        (target == m_hPatternEdit && !m_useRegex)) {
+    target = ResolveTextBox(target);
+    if (m_applyingSuggestion || (target != m_hPatternEdit && target != m_hReplacementEdit)) {
         HideSuggestions();
         return;
     }
+    const bool patterns = (target == m_hPatternEdit);
+    if (!explicitTrigger && patterns && !m_useRegex) {
+        HideSuggestions();
+        return;
+    }
+
     const auto entries = RenamerCore::CollectOperations(GetEditText(m_hFolderEdit), L"", L"", false, false);
     const auto pattern = GetEditText(m_hPatternEdit);
-    const bool patterns = target == m_hPatternEdit;
-    m_suggestions = patterns ? RenamerCore::SuggestPatterns(entries.operations, m_ignoreCase)
-        : RenamerCore::SuggestReplacements(pattern, m_useRegex, m_ignoreCase, entries.operations,
-            pattern == m_groupLabelPattern ? m_groupLabels : std::vector<std::wstring>{});
 
+    bool filteringToken = false;
+    std::wstring tokenPrefix;
     if (!patterns) {
+        HWND edit = GetInnerEdit(target);
         DWORD start = 0, end = 0;
-        SendMessageW(target, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+        SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
         const auto text = GetEditText(target);
         const DWORD tokenStart = TokenStart(text, start, end);
         if (tokenStart < start) {
-            const auto prefix = text.substr(tokenStart, start - tokenStart);
-            m_suggestions.erase(std::remove_if(m_suggestions.begin(), m_suggestions.end(), [&](const auto& s) {
-                return s.replacement.rfind(prefix, 0) != 0;
-            }), m_suggestions.end());
+            filteringToken = true;
+            tokenPrefix = text.substr(tokenStart, start - tokenStart);
+        } else if (!explicitTrigger) {
+            HideSuggestions();
+            return;
         }
     }
 
+    m_suggestions = patterns
+        ? RenamerCore::SuggestPatterns(entries.operations, m_ignoreCase)
+        : RenamerCore::SuggestReplacements(pattern, m_useRegex, m_ignoreCase, entries.operations,
+            pattern == m_groupLabelPattern ? m_groupLabels : std::vector<std::wstring>{});
+
+    if (filteringToken) {
+        m_suggestions.erase(std::remove_if(m_suggestions.begin(), m_suggestions.end(), [&](const auto& s) {
+            return s.replaceWholeField || s.replacement.rfind(tokenPrefix, 0) != 0;
+        }), m_suggestions.end());
+    }
+
     if (!m_hSuggestionWindow) {
-        if (!m_widgetsInitialized) {
-            if (!wcw::Initialize(m_hInstance)) {
-                SetStatusText(L"Не удалось создать элементы подсказок.");
-                return;
-            }
-            m_widgetsInitialized = true;
-            wcw::SetTheme(wcw::DarkTheme());
-        }
         WNDCLASSW wc = {};
         wc.lpfnWndProc = SuggestionWindowProc;
         wc.hInstance = m_hInstance;
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
         wc.lpszClassName = SUGGESTION_CLASS;
         if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
+
+        WNDCLASSW listWc = {};
+        listWc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+        listWc.lpfnWndProc = SuggestionListProc;
+        listWc.hInstance = m_hInstance;
+        listWc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        listWc.lpszClassName = SUGGESTION_LIST_CLASS;
+        if (!RegisterClassW(&listWc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
+
         m_hSuggestionWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            SUGGESTION_CLASS, L"Подсказки переименования", WS_POPUP | WS_BORDER,
+            SUGGESTION_CLASS, L"Подсказки переименования", WS_POPUP | WS_CLIPCHILDREN,
             0, 0, 0, 0, m_hWnd, nullptr, m_hInstance, this);
         if (!m_hSuggestionWindow) return;
-        auto createScroll = [&](int id) {
+
+        auto createScroll = [&](int id, wcw::Color bg) {
             wcw::ScrollViewOptions options;
             options.parent = m_hSuggestionWindow;
             options.id = id;
             options.style = WS_VISIBLE;
-            options.appearance.background = wcw::Color::FromRgb(45, 45, 45);
-            options.appearance.focusWidthDip = 0;
-            options.trackAppearance.background = wcw::Color::FromRgb(55, 55, 55);
-            options.trackAppearance.trackThicknessDip = 4;
-            options.thumbAppearance.accent = wcw::Color::FromRgb(125, 125, 125);
-            options.thumbAppearance.thumbSizeDip = SCROLLBAR_WIDTH_DIP;
-            options.thumbAppearance.cornerRadiusDip = 4;
+            AppTheme::ConfigureScrollView(options, bg);
             HWND scroll = wcw::CreateScrollView(options);
             SetWindowSubclass(scroll, SuggestionScrollProc, 1, reinterpret_cast<DWORD_PTR>(this));
             SetWindowSubclass(wcw::GetScrollContentWindow(scroll), SuggestionScrollProc, 1,
                 reinterpret_cast<DWORD_PTR>(this));
             return scroll;
         };
-        m_hSuggestionListScroll = createScroll(LIST_SCROLL_ID);
-        m_hSuggestionDetailsScroll = createScroll(DETAILS_SCROLL_ID);
+
+        m_hSuggestionListScroll = createScroll(LIST_SCROLL_ID, AppTheme::CardBg);
+        m_hSuggestionDetailsScroll = createScroll(DETAILS_SCROLL_ID, AppTheme::InputBg);
         if (!m_hSuggestionListScroll || !m_hSuggestionDetailsScroll) {
             DestroyWindow(m_hSuggestionWindow);
             m_hSuggestionWindow = nullptr;
             return;
         }
-        m_hSuggestionList = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE |
-            LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 0, 0, 0, 0, wcw::GetScrollContentWindow(m_hSuggestionListScroll),
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(LIST_ID)), m_hInstance, nullptr);
-        m_hSuggestionDetails = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE |
-            ES_MULTILINE | ES_READONLY, 0, 0, 0, 0, wcw::GetScrollContentWindow(m_hSuggestionDetailsScroll),
+
+        m_hSuggestionList = CreateWindowExW(0, SUGGESTION_LIST_CLASS, L"",
+            WS_CHILD | WS_VISIBLE,
+            0, 0, 0, 0, wcw::GetScrollContentWindow(m_hSuggestionListScroll),
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(LIST_ID)), m_hInstance, this);
+
+        m_hSuggestionDetails = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY,
+            0, 0, 0, 0, wcw::GetScrollContentWindow(m_hSuggestionDetailsScroll),
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(DETAILS_ID)), m_hInstance, nullptr);
-        for (HWND control : {m_hSuggestionList, m_hSuggestionDetails}) {
-            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFont), FALSE);
-            SetWindowSubclass(control, SuggestionListProc, 1, reinterpret_cast<DWORD_PTR>(this));
-        }
-        SendMessageW(m_hSuggestionList, LB_SETITEMHEIGHT, 0, 24);
+
+        SendMessageW(m_hSuggestionDetails, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFont), FALSE);
+        SetWindowSubclass(m_hSuggestionDetails, SuggestionDetailsProc, 1, reinterpret_cast<DWORD_PTR>(this));
     }
+
     m_suggestionTarget = target;
-    SendMessageW(m_hSuggestionList, WM_SETREDRAW, FALSE, 0);
-    SendMessageW(m_hSuggestionList, LB_RESETCONTENT, 0, 0);
-    for (const auto& s : m_suggestions) {
-        const std::wstring label = s.title + (patterns ? L"  ·  " + std::to_wstring(s.matchCount) +
-            L" из " + std::to_wstring(s.totalCount) : L"");
-        SendMessageW(m_hSuggestionList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-    }
-    if (m_suggestions.empty()) {
-        SendMessageW(m_hSuggestionList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Нет подходящих подсказок"));
-    }
-    SendMessageW(m_hSuggestionList, LB_SETCURSEL, 0, 0);
-    SendMessageW(m_hSuggestionList, WM_SETREDRAW, TRUE, 0);
+    m_hoveredSuggestion = -1;
+    m_selectedSuggestion = m_suggestions.empty() ? -1 : 0;
 
     RECT anchor = {};
     GetWindowRect(target, &anchor);
-    MONITORINFO monitor = {sizeof(MONITORINFO)};
+    MONITORINFO monitor = { sizeof(MONITORINFO) };
     GetMonitorInfoW(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST), &monitor);
-    const int width = std::min(std::max(620, static_cast<int>(anchor.right - anchor.left + 110)),
+    const int width = (std::min)((std::max)(640, static_cast<int>(anchor.right - anchor.left + 124)),
         static_cast<int>(monitor.rcWork.right - monitor.rcWork.left));
-    const int height = std::min(370, static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top));
+    const int height = (std::min)(386, static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top));
     const int x = std::clamp(static_cast<int>(anchor.left), static_cast<int>(monitor.rcWork.left),
         static_cast<int>(monitor.rcWork.right) - width);
-    const int y = std::clamp(static_cast<int>(anchor.bottom + 3), static_cast<int>(monitor.rcWork.top),
+    const int y = std::clamp(static_cast<int>(anchor.bottom + 4), static_cast<int>(monitor.rcWork.top),
         static_cast<int>(monitor.rcWork.bottom) - height);
+
     const unsigned dpi = GetDpiForWindow(m_hSuggestionWindow);
-    const int listHeight = std::max(1, static_cast<int>(m_suggestions.size())) * 24;
-    const int listBar = listHeight > 120 ? wcw::DipToPx(SCROLLBAR_WIDTH_DIP, dpi) : 0;
-    MoveWindow(m_hSuggestionListScroll, 10, 10, width - 22, 120, TRUE);
-    MoveWindow(m_hSuggestionList, 0, 0, width - 22 - listBar, std::max(120, listHeight), TRUE);
-    wcw::SetScrollContentExtent(m_hSuggestionListScroll, {0, wcw::PxToDip(listHeight, dpi)});
+    const int itemH = SuggestionItemHeightPx(m_hSuggestionWindow);
+    const int listViewportH = 192;
+    const int listHeight = (std::max)(1, static_cast<int>(m_suggestions.size())) * itemH;
+    const int listBar = listHeight > listViewportH ? wcw::DipToPx(SCROLLBAR_WIDTH_DIP, dpi) : 0;
+
+    MoveWindow(m_hSuggestionListScroll, 10, 10, width - 20, listViewportH, TRUE);
+    MoveWindow(m_hSuggestionList, 0, 0, (std::max)(1, width - 20 - listBar), (std::max)(listViewportH, listHeight), TRUE);
+    wcw::SetScrollContentExtent(m_hSuggestionListScroll, { 0.0f, wcw::PxToDip(listHeight, dpi) });
     wcw::SetScrollOffset(m_hSuggestionListScroll, {});
-    MoveWindow(m_hSuggestionDetailsScroll, 12, 142, width - 26, height - 154, TRUE);
+
+    MoveWindow(m_hSuggestionDetailsScroll, 12, listViewportH + 22, width - 24, height - listViewportH - 34, TRUE);
     UpdateSuggestionDetails();
     SetWindowPos(m_hSuggestionWindow, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(m_hSuggestionWindow, nullptr, TRUE);
+    InvalidateRect(m_hSuggestionList, nullptr, FALSE);
 }
 
 void Application::UpdateSuggestionDetails() {
-    const auto selected = SendMessageW(m_hSuggestionList, LB_GETCURSEL, 0, 0);
-    if (selected == LB_ERR || static_cast<size_t>(selected) >= m_suggestions.size()) {
+    if (m_selectedSuggestion < 0 || static_cast<size_t>(m_selectedSuggestion) >= m_suggestions.size()) {
         SetEditText(m_hSuggestionDetails,
-            L"Для подбора паттерна выберите папку с похожими именами. Предлагаются сезоны, серии, числовые части и частые замены.\r\n"
-            L"В поле замены: Ctrl+Space — счётчики и доступные группы. Удалите незавершённый токен, чтобы увидеть весь список.\r\n\r\nEsc — закрыть.");
+            L"Выберите папку с похожими файлами — приложение найдёт блоки и форматы номеров.\r\n"
+            L"В поле замены: Ctrl+Space — готовые шаблоны, счётчики {n} и группы regex.\r\n\r\nEsc — закрыть.");
         LayoutSuggestionDetails();
         return;
     }
-    const auto& s = m_suggestions[static_cast<size_t>(selected)];
-    const bool patterns = m_suggestionTarget == m_hPatternEdit;
-    std::wstring text = patterns
-        ? L"Enter / двойной щелчок — заполнить паттерн и замену; Esc — закрыть.\r\n"
-        : L"Enter / двойной щелчок — вставить в позицию курсора; Esc — закрыть.\r\n";
+
+    const auto& s = m_suggestions[static_cast<size_t>(m_selectedSuggestion)];
+    const bool patterns = (m_suggestionTarget == m_hPatternEdit);
+    std::wstring text;
+    if (patterns) {
+        text = L"Enter / двойной щелчок — применить паттерн и шаблон замены; Esc — закрыть.\r\n";
+    } else if (s.replaceWholeField) {
+        text = L"Enter / двойной щелчок — подставить готовый шаблон замены; Esc — закрыть.\r\n";
+    } else {
+        text = L"Enter / двойной щелчок — вставить токен в позицию курсора; Esc — закрыть.\r\n";
+    }
+
     text += s.description + L"\r\n\r\n";
     if (patterns) {
         text += L"Паттерн: " + s.pattern + L"\r\nЗамена: " +
             (s.replacement.empty() ? L"(пусто — удалить совпадение)" : s.replacement) + L"\r\n";
+    } else if (s.replaceWholeField) {
+        text += L"Шаблон: " + s.replacement + L"\r\n";
     }
     if (!s.exampleBefore.empty()) text += s.exampleBefore + L"  →  " + s.exampleAfter + L"\r\n";
     if (!s.unmatchedExample.empty()) text += L"Не подходит: " + s.unmatchedExample;
+
     SetEditText(m_hSuggestionDetails, text);
     LayoutSuggestionDetails();
 
-    // The list itself is full-height; the custom viewport scrolls to the selection.
+    // Keep selected item scrolled into view in custom viewport.
     const unsigned dpi = GetDpiForWindow(m_hSuggestionListScroll);
+    const int itemH = SuggestionItemHeightPx(m_hSuggestionListScroll);
     RECT viewport = {};
     GetClientRect(m_hSuggestionListScroll, &viewport);
     const auto offset = wcw::GetScrollOffset(m_hSuggestionListScroll).value_or(wcw::ScrollOffsetDip{});
     float y = offset.y;
-    const float top = wcw::PxToDip(static_cast<int>(selected) * 24, dpi);
-    const float bottom = top + wcw::PxToDip(24, dpi);
+    const float top = wcw::PxToDip(m_selectedSuggestion * itemH, dpi);
+    const float bottom = top + wcw::PxToDip(itemH, dpi);
     const float page = wcw::PxToDip(viewport.bottom, dpi);
     if (top < y) y = top;
     else if (bottom > y + page) y = bottom - page;
-    wcw::SetScrollOffset(m_hSuggestionListScroll, {0, y});
+    wcw::SetScrollOffset(m_hSuggestionListScroll, { 0.0f, y });
 }
 
 void Application::LayoutSuggestionDetails() {
@@ -239,70 +309,88 @@ void Application::LayoutSuggestionDetails() {
     RECT bounds = {};
     GetClientRect(m_hSuggestionDetailsScroll, &bounds);
     if (bounds.right <= 0 || bounds.bottom <= 0) return;
+
     HDC dc = GetDC(m_hSuggestionDetails);
     const auto oldFont = SelectObject(dc, m_hFont);
     TEXTMETRICW metrics = {};
     GetTextMetricsW(dc, &metrics);
     SelectObject(dc, oldFont);
     ReleaseDC(m_hSuggestionDetails, dc);
+
     const unsigned dpi = GetDpiForWindow(m_hSuggestionDetailsScroll);
     int width = bounds.right;
     auto measure = [&] {
         MoveWindow(m_hSuggestionDetails, 0, 0, width, bounds.bottom, FALSE);
         return static_cast<int>(SendMessageW(m_hSuggestionDetails, EM_GETLINECOUNT, 0, 0)) *
-            std::max(1L, metrics.tmHeight) + 4;
+            (std::max)(1L, metrics.tmHeight) + 6;
     };
     int contentHeight = measure();
     if (contentHeight > bounds.bottom) {
-        width = std::max(1, width - wcw::DipToPx(SCROLLBAR_WIDTH_DIP, dpi));
+        width = (std::max)(1, width - wcw::DipToPx(SCROLLBAR_WIDTH_DIP, dpi));
         contentHeight = measure();
     }
-    MoveWindow(m_hSuggestionDetails, 0, 0, width, contentHeight, TRUE);
-    wcw::SetScrollContentExtent(m_hSuggestionDetailsScroll, {0, wcw::PxToDip(contentHeight, dpi)});
+    MoveWindow(m_hSuggestionDetails, 0, 0, width, (std::max)(static_cast<int>(bounds.bottom), contentHeight), TRUE);
+    wcw::SetScrollContentExtent(m_hSuggestionDetailsScroll, { 0.0f, wcw::PxToDip(contentHeight, dpi) });
     wcw::SetScrollOffset(m_hSuggestionDetailsScroll, {});
 }
 
 void Application::ApplySuggestion() {
-    const auto selected = SendMessageW(m_hSuggestionList, LB_GETCURSEL, 0, 0);
-    if (selected == LB_ERR || static_cast<size_t>(selected) >= m_suggestions.size()) {
+    if (m_selectedSuggestion < 0 || static_cast<size_t>(m_selectedSuggestion) >= m_suggestions.size()) {
         HideSuggestions();
         return;
     }
-    const auto s = m_suggestions[static_cast<size_t>(selected)];
+
+    const auto s = m_suggestions[static_cast<size_t>(m_selectedSuggestion)];
     const HWND target = m_suggestionTarget;
     m_applyingSuggestion = true;
+
     if (target == m_hPatternEdit) {
+        SetUseRegex(true);
+        if (s.requiresIgnoreCase) {
+            SetIgnoreCase(true);
+        }
         SetEditText(m_hPatternEdit, s.pattern);
         SetEditText(m_hReplacementEdit, s.replacement);
         m_groupLabelPattern = s.pattern;
         m_groupLabels = s.groups;
-        SetFocus(m_hReplacementEdit);
-        // Select the placeholder title so typing a name replaces it immediately.
+        FocusTextBox(m_hReplacementEdit);
+        HWND repEdit = GetInnerEdit(m_hReplacementEdit);
         const size_t placeholder = s.replacement.rfind(L"Название", 0) == 0 ? 8 : 0;
-        SendMessageW(m_hReplacementEdit, EM_SETSEL, 0, static_cast<LPARAM>(placeholder));
+        SendMessageW(repEdit, EM_SETSEL, 0, static_cast<LPARAM>(placeholder));
     } else if (target == m_hReplacementEdit) {
-        DWORD start = 0, end = 0;
-        SendMessageW(target, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
-        const auto text = GetEditText(target);
-        const DWORD tokenStart = TokenStart(text, start, end);
-        if (tokenStart < start) end = TokenEnd(text, tokenStart, start);
-        start = tokenStart;
-        SendMessageW(target, EM_SETSEL, start, end);
-        SendMessageW(target, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(s.replacement.c_str()));
+        HWND edit = GetInnerEdit(target);
+        if (s.replaceWholeField) {
+            SetEditText(target, s.replacement);
+            FocusTextBox(target);
+            const size_t placeholder = s.replacement.rfind(L"Название", 0) == 0 ? 8 : 0;
+            SendMessageW(edit, EM_SETSEL, 0, static_cast<LPARAM>(placeholder));
+        } else {
+            DWORD start = 0, end = 0;
+            SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+            const auto text = GetEditText(target);
+            const DWORD tokenStart = TokenStart(text, start, end);
+            if (tokenStart < start) end = TokenEnd(text, tokenStart, start);
+            start = tokenStart;
+            SendMessageW(edit, EM_SETSEL, start, end);
+            SendMessageW(edit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(s.replacement.c_str()));
+        }
     }
+
     HideSuggestions();
     m_applyingSuggestion = false;
     UpdatePreview();
 }
 
 bool Application::HandleSuggestionKey(WPARAM key) {
-    const HWND focus = GetFocus();
+    const HWND focusBox = ResolveTextBox(GetFocus());
     if (key == VK_SPACE && (GetKeyState(VK_CONTROL) & 0x8000) &&
-        (focus == m_hPatternEdit || focus == m_hReplacementEdit)) {
-        ShowSuggestions(focus);
+        (focusBox == m_hPatternEdit || focusBox == m_hReplacementEdit)) {
+        ShowSuggestions(focusBox, true);
         return true;
     }
-    if (!m_hSuggestionWindow || !IsWindowVisible(m_hSuggestionWindow) || focus != m_suggestionTarget) return false;
+    if (!m_hSuggestionWindow || !IsWindowVisible(m_hSuggestionWindow) || focusBox != m_suggestionTarget) {
+        return false;
+    }
     if (key == VK_ESCAPE) {
         HideSuggestions();
         return true;
@@ -314,10 +402,7 @@ bool Application::HandleSuggestionKey(WPARAM key) {
     if (key == VK_UP || key == VK_DOWN) {
         const int count = static_cast<int>(m_suggestions.size());
         if (count > 0) {
-            const int selected = static_cast<int>(SendMessageW(m_hSuggestionList, LB_GETCURSEL, 0, 0));
-            const int next = (selected + (key == VK_DOWN ? 1 : count - 1)) % count;
-            SendMessageW(m_hSuggestionList, LB_SETCURSEL, next, 0);
-            UpdateSuggestionDetails();
+            SelectSuggestionIndex(m_selectedSuggestion + (key == VK_DOWN ? 1 : -1));
         }
         return true;
     }
@@ -332,47 +417,235 @@ LRESULT CALLBACK Application::SuggestionWindowProc(HWND window, UINT message, WP
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
     }
     if (!app) return DefWindowProcW(window, message, wParam, lParam);
+
     switch (message) {
-    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
     case WM_ERASEBKGND:
-        {
-            RECT rect;
-            GetClientRect(window, &rect);
-            FillRect(reinterpret_cast<HDC>(wParam), &rect, app->m_hCardBrush);
-        }
         return 1;
-    case WM_CTLCOLORLISTBOX:
+    case WM_PAINT:
+        {
+            PAINTSTRUCT ps = {};
+            HDC hdc = BeginPaint(window, &ps);
+            RECT rc = {};
+            GetClientRect(window, &rc);
+
+            HBRUSH bgBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::CardBg));
+            FillRect(hdc, &rc, bgBrush);
+            DeleteObject(bgBrush);
+
+            // Details container subtle inset fill.
+            RECT detailsBg = { 8, 208, rc.right - 8, rc.bottom - 8 };
+            HBRUSH detBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::InputBg));
+            FillRect(hdc, &detailsBg, detBrush);
+            DeleteObject(detBrush);
+
+            HPEN borderPen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::InputBorder));
+            HGDIOBJ oldPen = SelectObject(hdc, borderPen);
+            HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, 0, 0, rc.right, rc.bottom);
+            MoveToEx(hdc, 10, 206, nullptr);
+            LineTo(hdc, rc.right - 10, 206);
+            SelectObject(hdc, oldBrush);
+            SelectObject(hdc, oldPen);
+            DeleteObject(borderPen);
+
+            EndPaint(window, &ps);
+            return 0;
+        }
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC:
-        SetTextColor(reinterpret_cast<HDC>(wParam), RGB(243, 244, 246));
-        SetBkColor(reinterpret_cast<HDC>(wParam), RGB(45, 45, 45));
-        return reinterpret_cast<LRESULT>(app->m_hCardBrush);
-    case WM_COMMAND:
-        if (LOWORD(wParam) == LIST_ID && HIWORD(wParam) == LBN_SELCHANGE) app->UpdateSuggestionDetails();
-        return 0;
+        {
+            static HBRUSH s_detailsBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::InputBg));
+            SetTextColor(reinterpret_cast<HDC>(wParam), AppTheme::ToColorRef(AppTheme::TextPrimary));
+            SetBkColor(reinterpret_cast<HDC>(wParam), AppTheme::ToColorRef(AppTheme::InputBg));
+            return reinterpret_cast<LRESULT>(s_detailsBrush);
+        }
     }
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* app = reinterpret_cast<Application*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        app = static_cast<Application*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+        return TRUE;
+    }
+    if (!app) return DefWindowProcW(window, message, wParam, lParam);
+
+    switch (message) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_MOUSEMOVE:
+        {
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, window, 0 };
+            TrackMouseEvent(&tme);
+            const int row = GET_Y_LPARAM(lParam) / SuggestionItemHeightPx(window);
+            const int clamped = (row >= 0 && row < static_cast<int>(app->m_suggestions.size())) ? row : -1;
+            if (clamped != app->m_hoveredSuggestion) {
+                app->m_hoveredSuggestion = clamped;
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            return 0;
+        }
+    case WM_MOUSELEAVE:
+        if (app->m_hoveredSuggestion != -1) {
+            app->m_hoveredSuggestion = -1;
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+        {
+            const int row = GET_Y_LPARAM(lParam) / SuggestionItemHeightPx(window);
+            if (row >= 0 && row < static_cast<int>(app->m_suggestions.size())) {
+                app->SelectSuggestionIndex(row);
+                if (message == WM_LBUTTONDBLCLK) {
+                    app->ApplySuggestion();
+                }
+            }
+            return 0;
+        }
+    case WM_MOUSEWHEEL:
+        if (app->m_hSuggestionListScroll) {
+            SendMessageW(app->m_hSuggestionListScroll, message, wParam, lParam);
+            return 0;
+        }
+        break;
+    case WM_PAINT:
+        {
+            PAINTSTRUCT ps = {};
+            HDC hdc = BeginPaint(window, &ps);
+            RECT rc = {};
+            GetClientRect(window, &rc);
+            const int width = rc.right - rc.left;
+            const int dirtyW = ps.rcPaint.right - ps.rcPaint.left;
+            const int dirtyH = ps.rcPaint.bottom - ps.rcPaint.top;
+            if (width <= 0 || dirtyW <= 0 || dirtyH <= 0) {
+                EndPaint(window, &ps);
+                return 0;
+            }
+
+            HDC memDC = CreateCompatibleDC(hdc);
+            HBITMAP bmp = CreateCompatibleBitmap(hdc, dirtyW, dirtyH);
+            HGDIOBJ oldBmp = SelectObject(memDC, bmp);
+            SetViewportOrgEx(memDC, -ps.rcPaint.left, -ps.rcPaint.top, nullptr);
+
+            HBRUSH bgBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::CardBg));
+            FillRect(memDC, &ps.rcPaint, bgBrush);
+            DeleteObject(bgBrush);
+
+            SetBkMode(memDC, TRANSPARENT);
+
+            if (app->m_suggestions.empty()) {
+                SelectObject(memDC, app->m_hFont);
+                SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextMuted));
+                RECT emptyRc = { 12, 12, width - 12, 56 };
+                DrawTextW(memDC, L"Нет подходящих подсказок", -1, &emptyRc,
+                          DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+            } else {
+                const int itemH = SuggestionItemHeightPx(window);
+                const int count = static_cast<int>(app->m_suggestions.size());
+                const int firstRow = (std::max)(0, static_cast<int>(ps.rcPaint.top) / itemH);
+                const int lastRow = (std::min)(count - 1, static_cast<int>(ps.rcPaint.bottom) / itemH);
+                const bool patterns = (app->m_suggestionTarget == app->m_hPatternEdit);
+
+                Gdiplus::Graphics g(memDC);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                HPEN hairlinePen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::RowHairline));
+
+                for (int row = firstRow; row <= lastRow; ++row) {
+                    const auto& s = app->m_suggestions[static_cast<size_t>(row)];
+                    const int y = row * itemH;
+                    RECT rowRc = { 0, y, width, y + itemH };
+
+                    wcw::Color bg = AppTheme::CardBg;
+                    if (row == app->m_hoveredSuggestion) bg = AppTheme::RowHover;
+                    if (row == app->m_selectedSuggestion) bg = AppTheme::RowSelected;
+
+                    HBRUSH rowBrush = CreateSolidBrush(AppTheme::ToColorRef(bg));
+                    FillRect(memDC, &rowRc, rowBrush);
+                    DeleteObject(rowBrush);
+
+                    if (row == app->m_selectedSuggestion) {
+                        RECT barRc = { 0, y + 4, 3, y + itemH - 4 };
+                        HBRUSH barBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::Accent));
+                        FillRect(memDC, &barRc, barBrush);
+                        DeleteObject(barBrush);
+                    }
+
+                    HGDIOBJ oldPen = SelectObject(memDC, hairlinePen);
+                    MoveToEx(memDC, 8, y + itemH - 1, nullptr);
+                    LineTo(memDC, width - 8, y + itemH - 1);
+                    SelectObject(memDC, oldPen);
+
+                    // Badge on right side of line 1.
+                    const std::wstring badge = patterns
+                        ? (std::to_wstring(s.matchCount) + L" из " + std::to_wstring(s.totalCount))
+                        : (s.replaceWholeField ? L"Шаблон" : s.replacement);
+
+                    SelectObject(memDC, app->m_hSmallFont);
+                    SIZE badgeSize = {};
+                    GetTextExtentPoint32W(memDC, badge.c_str(), static_cast<int>(badge.size()), &badgeSize);
+                    const int pillW = badgeSize.cx + 16;
+                    const int pillH = 20;
+                    const int pillX = width - 10 - pillW;
+                    const int pillY = y + 5;
+
+                    DrawRoundedPill(g, static_cast<float>(pillX), static_cast<float>(pillY),
+                                    static_cast<float>(pillW), static_cast<float>(pillH), 5.0f,
+                                    s.replaceWholeField ? wcw::Color::FromRgb(0x23, 0x3D, 0x34) : AppTheme::BadgeBg);
+
+                    SetTextColor(memDC, AppTheme::ToColorRef(s.replaceWholeField ? AppTheme::Success : AppTheme::BadgeText));
+                    RECT badgeRc = { pillX, pillY, pillX + pillW, pillY + pillH };
+                    DrawTextW(memDC, badge.c_str(), -1, &badgeRc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+
+                    // Line 1: title
+                    SelectObject(memDC, app->m_hBoldFont);
+                    SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextPrimary));
+                    RECT titleRc = { 12, y + 4, (std::max)(24, pillX - 10), y + 24 };
+                    DrawTextW(memDC, s.title.c_str(), -1, &titleRc,
+                              DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                    // Line 2: live example or description snippet
+                    SelectObject(memDC, app->m_hSmallFont);
+                    SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextMuted));
+                    const std::wstring subtitle = !s.exampleBefore.empty()
+                        ? (s.exampleBefore + L"  →  " + s.exampleAfter)
+                        : s.description;
+                    RECT subRc = { 12, y + 24, width - 12, y + itemH - 3 };
+                    DrawTextW(memDC, subtitle.c_str(), -1, &subRc,
+                              DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+                }
+
+                DeleteObject(hairlinePen);
+            }
+
+            SetViewportOrgEx(memDC, 0, 0, nullptr);
+            BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top, dirtyW, dirtyH, memDC, 0, 0, SRCCOPY);
+            SelectObject(memDC, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(memDC);
+            EndPaint(window, &ps);
+            return 0;
+        }
+    }
+
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+LRESULT CALLBACK Application::SuggestionDetailsProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
     UINT_PTR, DWORD_PTR data) {
     auto* app = reinterpret_cast<Application*>(data);
     if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
-        if (window == app->m_hSuggestionList) {
-            const auto hit = SendMessageW(window, LB_ITEMFROMPOINT, 0, lParam);
-            if (!HIWORD(hit)) {
-                SendMessageW(window, LB_SETCURSEL, LOWORD(hit), 0);
-                app->UpdateSuggestionDetails();
-                if (message == WM_LBUTTONDBLCLK) app->ApplySuggestion();
-            }
-        }
-        // Keep the caret/selection in the original edit control.
         return 0;
     }
-    if (message == WM_MOUSEWHEEL) {
-        SendMessageW(window == app->m_hSuggestionDetails ? app->m_hSuggestionDetailsScroll : app->m_hSuggestionListScroll,
-            message, wParam, lParam);
+    if (message == WM_MOUSEWHEEL && app && app->m_hSuggestionDetailsScroll) {
+        SendMessageW(app->m_hSuggestionDetailsScroll, message, wParam, lParam);
         return 0;
     }
     return DefSubclassProc(window, message, wParam, lParam);
@@ -382,7 +655,7 @@ LRESULT CALLBACK Application::SuggestionScrollProc(HWND window, UINT message, WP
     UINT_PTR, DWORD_PTR data) {
     auto* app = reinterpret_cast<Application*>(data);
     if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-    if (message == WM_CTLCOLORLISTBOX || message == WM_CTLCOLOREDIT || message == WM_CTLCOLORSTATIC || message == WM_COMMAND) {
+    if (message == WM_CTLCOLOREDIT || message == WM_CTLCOLORSTATIC || message == WM_COMMAND) {
         return SendMessageW(app->m_hSuggestionWindow, message, wParam, lParam);
     }
     if (message == WM_LBUTTONDOWN &&
@@ -392,7 +665,7 @@ LRESULT CALLBACK Application::SuggestionScrollProc(HWND window, UINT message, WP
         const bool wasApplying = app->m_applyingSuggestion;
         app->m_applyingSuggestion = true;
         const auto result = DefSubclassProc(window, message, wParam, lParam);
-        if (app->m_suggestionTarget) SetFocus(app->m_suggestionTarget);
+        if (app->m_suggestionTarget) app->FocusTextBox(app->m_suggestionTarget);
         app->m_applyingSuggestion = wasApplying;
         return result;
     }

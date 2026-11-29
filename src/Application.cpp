@@ -1,12 +1,15 @@
-
 #include "Application.h"
 
+#include "AppTheme.h"
 #include "ExplorerPathProvider.h"
 #include "RenamerService.h"
 #include "ToolTip.h"
 #include "UiRenderer.h"
 #include "UpdateService.h"
 #include "resource.h"
+
+#include <wcw/Controls.h>
+#include <wcw/Geometry.h>
 #include <wcw/Runtime.h>
 
 #include <windowsx.h>
@@ -30,12 +33,11 @@
 
 namespace fs = std::filesystem;
 
-
 namespace {
 const wchar_t* WINDOW_CLASS_NAME = L"FileRenamerWinApiClass";
 const wchar_t* INFO_WINDOW_CLASS_NAME = L"FileRenamerInfoWindowClass";
 const wchar_t* MESSAGE_WINDOW_CLASS_NAME = L"FileRenamerMessageWindowClass";
-const wchar_t* APP_VERSION = L"1.1.0";
+const wchar_t* APP_VERSION = L"1.2.0";
 
 enum ControlId {
     ID_FOLDER_EDIT = 1001,
@@ -45,8 +47,7 @@ enum ControlId {
     ID_REGEX_CHECKBOX = 1005,
     ID_IGNORE_CASE_CHECKBOX = 1006,
     ID_RENAME_BUTTON = 1007,
-    ID_CURRENT_PREVIEW = 1008,
-    ID_RESULT_PREVIEW = 1009,
+    ID_PREVIEW_TABLE = 1008,
     ID_HELP_BUTTON = 1010,
     ID_PATTERN_SUGGESTIONS = 1011,
     ID_REPLACEMENT_SUGGESTIONS = 1012
@@ -55,8 +56,9 @@ enum ControlId {
 enum MenuId {
     ID_MENU_HELP_HOTKEYS = 2001,
     ID_MENU_HELP_ABOUT = 2002,
-    ID_MENU_HELP_SEPARATOR = 2003,
-    ID_MENU_CONTEXT_COPY = 2004
+    ID_MENU_CONTEXT_COPY = 2004,
+    ID_MENU_CONTEXT_PASTE = 2005,
+    ID_MENU_CONTEXT_SELECT_ALL = 2006
 };
 
 enum InfoControlId {
@@ -128,103 +130,60 @@ std::wstring PathCompareKey(const std::wstring& rawPath) {
 
     std::error_code absoluteEc;
     const fs::path absolutePath = fs::absolute(fs::path(rawPath), absoluteEc);
-    std::wstring key = absoluteEc
+    const std::wstring key = absoluteEc
         ? fs::path(rawPath).lexically_normal().wstring()
         : absolutePath.lexically_normal().wstring();
+    return RenamerCore::ToLowerCopy(key);
+}
 
-    const int required = LCMapStringEx(
-        LOCALE_NAME_INVARIANT,
-        LCMAP_LOWERCASE | LCMAP_LINGUISTIC_CASING,
-        key.c_str(),
-        -1,
-        nullptr,
-        0,
-        nullptr,
-        nullptr,
-        0
-    );
-    if (required > 1) {
-        std::wstring lowered(static_cast<size_t>(required), L'\0');
-        const int written = LCMapStringEx(
-            LOCALE_NAME_INVARIANT,
-            LCMAP_LOWERCASE | LCMAP_LINGUISTIC_CASING,
-            key.c_str(),
-            -1,
-            lowered.data(),
-            required,
-            nullptr,
-            nullptr,
-            0
-        );
-        if (written > 0) {
-            lowered.resize(static_cast<size_t>(written - 1));
-            return lowered;
+void CopyEditSelectionToClipboard(HWND editControl) {
+    if (!editControl || !IsWindow(editControl)) return;
+    const int textLength = GetWindowTextLengthW(editControl);
+    if (textLength <= 0) return;
+
+    std::wstring controlText(static_cast<size_t>(textLength) + 1, L'\0');
+    GetWindowTextW(editControl, controlText.data(), textLength + 1);
+    controlText.resize(static_cast<size_t>(textLength));
+
+    DWORD selectionStart = 0;
+    DWORD selectionEnd = 0;
+    SendMessageW(editControl, EM_GETSEL, reinterpret_cast<WPARAM>(&selectionStart), reinterpret_cast<LPARAM>(&selectionEnd));
+
+    std::wstring textToCopy = controlText;
+    if (selectionEnd > selectionStart) {
+        const size_t start = (std::min)(static_cast<size_t>(selectionStart), controlText.size());
+        const size_t end = (std::min)(static_cast<size_t>(selectionEnd), controlText.size());
+        if (end > start) {
+            textToCopy = controlText.substr(start, end - start);
         }
     }
 
-    std::transform(key.begin(), key.end(), key.begin(), [](wchar_t ch) {
-        return static_cast<wchar_t>(std::towlower(ch));
-    });
-    return key;
-}
-
-const wchar_t* GetHelpMenuItemText(UINT itemId) {
-    switch (itemId) {
-    case ID_MENU_HELP_HOTKEYS:
-        return L"Горячие клавиши";
-    case ID_MENU_HELP_ABOUT:
-        return L"О программе";
-    case ID_MENU_CONTEXT_COPY:
-        return L"Копировать";
-    default:
-        return nullptr;
+    HWND host = GetAncestor(editControl, GA_ROOT);
+    if (OpenClipboard(host ? host : editControl)) {
+        EmptyClipboard();
+        const size_t bytes = (textToCopy.size() + 1) * sizeof(wchar_t);
+        HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (memory) {
+            void* memoryData = GlobalLock(memory);
+            if (memoryData) {
+                wcscpy_s(static_cast<wchar_t*>(memoryData), textToCopy.size() + 1, textToCopy.c_str());
+                GlobalUnlock(memory);
+                if (!SetClipboardData(CF_UNICODETEXT, memory)) {
+                    GlobalFree(memory);
+                }
+            } else {
+                GlobalFree(memory);
+            }
+        }
+        CloseClipboard();
     }
 }
 
-const wchar_t* GetMenuItemText(UINT itemId, ULONG_PTR itemData) {
-    if (itemData != 0) {
-        return reinterpret_cast<const wchar_t*>(itemData);
-    }
-    return GetHelpMenuItemText(itemId);
-}
+HWND g_activeContextEdit = nullptr;
+
 } // namespace
 
-Application::Application()
-    : m_hInstance(nullptr)
-    , m_hWnd(nullptr)
-    , m_hFolderLabel(nullptr)
-    , m_hFolderEdit(nullptr)
-    , m_hBrowseButton(nullptr)
-    , m_hPatternLabel(nullptr)
-    , m_hPatternEdit(nullptr)
-    , m_hReplacementLabel(nullptr)
-    , m_hReplacementEdit(nullptr)
-    , m_hRegexCheckbox(nullptr)
-    , m_hIgnoreCaseCheckbox(nullptr)
-    , m_hRenameButton(nullptr)
-    , m_hHelpButton(nullptr)
-    , m_hStatusLabel(nullptr)
-    , m_hCurrentLabel(nullptr)
-    , m_hResultLabel(nullptr)
-    , m_hCurrentPreview(nullptr)
-    , m_hResultPreview(nullptr)
-    , m_hHotkeysWindow(nullptr)
-    , m_hAboutWindow(nullptr)
-    , m_hHelpMenu(nullptr)
-    , m_hBackgroundBrush(nullptr)
-    , m_hCardBrush(nullptr)
-    , m_hFont(nullptr)
-    , m_hMonoFont(nullptr)
-    , m_gdiplusToken(0)
-    , m_comInitialized(false)
-    , m_useRegex(false)
-    , m_ignoreCase(false)
-    , m_infoWindowClassRegistered(false)
-    , m_messageWindowClassRegistered(false)
-    , m_updateBusy(false)
-    , m_hoveredControl(nullptr)
-    , m_pressedControl(nullptr) {
-}
+Application::Application() = default;
 
 Application::~Application() {
     Shutdown();
@@ -249,8 +208,15 @@ bool Application::Initialize(HINSTANCE hInstance) {
     icex.dwICC = ICC_WIN95_CLASSES;
     InitCommonControlsEx(&icex);
 
-    m_hBackgroundBrush = CreateSolidBrush(RGB(26, 26, 26));
-    m_hCardBrush = CreateSolidBrush(RGB(45, 45, 45));
+    if (!wcw::Initialize(m_hInstance)) {
+        MessageBox(nullptr, L"Не удалось инициализировать виджеты интерфейса", L"Ошибка", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    m_widgetsInitialized = true;
+    wcw::SetTheme(AppTheme::BuildWcwTheme());
+
+    m_hBackgroundBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::WindowBg));
+    m_hCardBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::CardBg));
 
     WNDCLASSEX wcex = {};
     wcex.cbSize = sizeof(wcex);
@@ -269,7 +235,7 @@ bool Application::Initialize(HINSTANCE hInstance) {
     }
 
     const int windowWidth = 980;
-    const int windowHeight = 620;
+    const int windowHeight = 640;
     const int x = (GetSystemMetrics(SM_CXSCREEN) - windowWidth) / 2;
     const int y = (GetSystemMetrics(SM_CYSCREEN) - windowHeight) / 2;
 
@@ -277,7 +243,7 @@ bool Application::Initialize(HINSTANCE hInstance) {
         0,
         WINDOW_CLASS_NAME,
         Application::WINDOW_TITLE,
-        WS_OVERLAPPEDWINDOW,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         x,
         y,
         windowWidth,
@@ -295,7 +261,6 @@ bool Application::Initialize(HINSTANCE hInstance) {
     SetWindowTextW(m_hWnd, Application::WINDOW_TITLE);
 
     CreateControls();
-    CreateHelpMenu();
     if (!RegisterInfoWindowClass()) {
         MessageBox(nullptr, L"Не удалось зарегистрировать класс информационного окна", L"Ошибка", MB_OK | MB_ICONERROR);
         return false;
@@ -304,6 +269,7 @@ bool Application::Initialize(HINSTANCE hInstance) {
         MessageBox(nullptr, L"Не удалось зарегистрировать класс диалога сообщений", L"Ошибка", MB_OK | MB_ICONERROR);
         return false;
     }
+
     RECT clientRect = {};
     GetClientRect(m_hWnd, &clientRect);
     OnResize(clientRect.right - clientRect.left, clientRect.bottom - clientRect.top);
@@ -318,10 +284,14 @@ bool Application::Initialize(HINSTANCE hInstance) {
 int Application::Run() {
     MSG msg = {};
     while (GetMessage(&msg, nullptr, 0, 0)) {
-        if (msg.message == WM_LBUTTONDOWN && m_hSuggestionWindow &&
-            msg.hwnd != m_hSuggestionWindow && !IsChild(m_hSuggestionWindow, msg.hwnd) &&
-            msg.hwnd != m_suggestionTarget) {
-            HideSuggestions();
+        if (msg.message == WM_LBUTTONDOWN && m_hSuggestionWindow && IsWindowVisible(m_hSuggestionWindow)) {
+            const HWND targetEdit = GetInnerEdit(m_suggestionTarget);
+            const bool insidePopup = msg.hwnd == m_hSuggestionWindow || IsChild(m_hSuggestionWindow, msg.hwnd);
+            const bool insideTarget = msg.hwnd == m_suggestionTarget || (targetEdit && msg.hwnd == targetEdit);
+            const bool onTriggerBtn = msg.hwnd == m_hPatternSuggestionsButton || msg.hwnd == m_hReplacementSuggestionsButton;
+            if (!insidePopup && !insideTarget && !onTriggerBtn) {
+                HideSuggestions();
+            }
         }
         if (m_tooltil) {
             m_tooltil->RelayEvent(msg);
@@ -330,7 +300,8 @@ int Application::Run() {
         bool handled = false;
         if ((msg.message == WM_KEYDOWN || msg.message == WM_CHAR) &&
             (msg.hwnd == m_hWnd || (m_hWnd && IsChild(m_hWnd, msg.hwnd)))) {
-            HWND focused = GetFocus();
+            const HWND focused = GetFocus();
+            const HWND focusedBox = ResolveTextBox(focused);
 
             if (msg.message == WM_KEYDOWN) {
                 if (HandleSuggestionKey(msg.wParam)) continue;
@@ -344,24 +315,26 @@ int Application::Run() {
                     handled = true;
                     break;
                 case VK_ESCAPE:
-                    if (focused == m_hFolderEdit || focused == m_hPatternEdit || focused == m_hReplacementEdit) {
+                    if (focusedBox) {
                         SetFocus(m_hWnd);
                         handled = true;
                     }
                     break;
                 case VK_DOWN:
-                    if (focused == m_hPatternEdit) {
-                        SetFocus(m_hReplacementEdit);
-                        const int replacementLen = GetWindowTextLengthW(m_hReplacementEdit);
-                        SendMessage(m_hReplacementEdit, EM_SETSEL, replacementLen, replacementLen);
+                    if (focusedBox == m_hPatternEdit) {
+                        FocusTextBox(m_hReplacementEdit);
+                        const HWND edit = GetInnerEdit(m_hReplacementEdit);
+                        const int replacementLen = GetWindowTextLengthW(edit);
+                        SendMessageW(edit, EM_SETSEL, replacementLen, replacementLen);
                         handled = true;
                     }
                     break;
                 case VK_UP:
-                    if (focused == m_hReplacementEdit) {
-                        SetFocus(m_hPatternEdit);
-                        const int patternLen = GetWindowTextLengthW(m_hPatternEdit);
-                        SendMessage(m_hPatternEdit, EM_SETSEL, patternLen, patternLen);
+                    if (focusedBox == m_hReplacementEdit) {
+                        FocusTextBox(m_hPatternEdit);
+                        const HWND edit = GetInnerEdit(m_hPatternEdit);
+                        const int patternLen = GetWindowTextLengthW(edit);
+                        SendMessageW(edit, EM_SETSEL, patternLen, patternLen);
                         handled = true;
                     }
                     break;
@@ -370,18 +343,13 @@ int Application::Run() {
                 }
             } else if (msg.message == WM_CHAR) {
                 const wchar_t ch = static_cast<wchar_t>(msg.wParam);
-                const bool inEditableInput =
-                    focused == m_hFolderEdit ||
-                    focused == m_hPatternEdit ||
-                    focused == m_hReplacementEdit ||
-                    msg.hwnd == m_hFolderEdit ||
-                    msg.hwnd == m_hPatternEdit ||
-                    msg.hwnd == m_hReplacementEdit;
+                const bool inEditableInput = focusedBox != nullptr || ResolveTextBox(msg.hwnd) != nullptr;
                 if (!inEditableInput && IsCharAlphaNumericW(ch) != FALSE) {
-                    SetFocus(m_hPatternEdit);
-                    const int patternLen = GetWindowTextLengthW(m_hPatternEdit);
-                    SendMessage(m_hPatternEdit, EM_SETSEL, patternLen, patternLen);
-                    SendMessage(m_hPatternEdit, WM_CHAR, msg.wParam, msg.lParam);
+                    FocusTextBox(m_hPatternEdit);
+                    const HWND edit = GetInnerEdit(m_hPatternEdit);
+                    const int patternLen = GetWindowTextLengthW(edit);
+                    SendMessageW(edit, EM_SETSEL, patternLen, patternLen);
+                    SendMessageW(edit, WM_CHAR, msg.wParam, msg.lParam);
                     handled = true;
                 }
             }
@@ -401,44 +369,40 @@ int Application::Run() {
 void Application::Shutdown() {
     StopFolderWatcher();
     HideSuggestions();
+
+    if (m_hWnd && IsWindow(m_hWnd)) {
+        KillTimer(m_hWnd, EXPLORER_SYNC_TIMER_ID);
+        KillTimer(m_hWnd, FOLDER_WATCH_DEBOUNCE_TIMER_ID);
+        KillTimer(m_hWnd, SUGGESTION_TIMER_ID);
+    }
+
+    if (m_hHotkeysWindow && IsWindow(m_hHotkeysWindow)) DestroyWindow(m_hHotkeysWindow);
+    m_hHotkeysWindow = nullptr;
+    if (m_hAboutWindow && IsWindow(m_hAboutWindow)) DestroyWindow(m_hAboutWindow);
+    m_hAboutWindow = nullptr;
     if (m_hSuggestionWindow && IsWindow(m_hSuggestionWindow)) DestroyWindow(m_hSuggestionWindow);
     m_hSuggestionWindow = nullptr;
+
+    m_previewTable.Destroy();
+
+    if (m_hWnd && IsWindow(m_hWnd)) {
+        DestroyWindow(m_hWnd);
+    }
+    m_hWnd = nullptr;
+
     if (m_widgetsInitialized) {
         wcw::Shutdown();
         m_widgetsInitialized = false;
     }
 
-    if (m_hWnd && IsWindow(m_hWnd)) {
-        KillTimer(m_hWnd, EXPLORER_SYNC_TIMER_ID);
-        KillTimer(m_hWnd, FOLDER_WATCH_DEBOUNCE_TIMER_ID);
-    }
-
     m_tooltil.reset();
 
-    if (m_hHelpMenu) {
-        DestroyMenu(m_hHelpMenu);
-        m_hHelpMenu = nullptr;
-    }
-
-    if (m_hFont) {
-        DeleteObject(m_hFont);
-        m_hFont = nullptr;
-    }
-
-    if (m_hMonoFont) {
-        DeleteObject(m_hMonoFont);
-        m_hMonoFont = nullptr;
-    }
-
-    if (m_hCardBrush) {
-        DeleteObject(m_hCardBrush);
-        m_hCardBrush = nullptr;
-    }
-
-    if (m_hBackgroundBrush) {
-        DeleteObject(m_hBackgroundBrush);
-        m_hBackgroundBrush = nullptr;
-    }
+    if (m_hFont) { DeleteObject(m_hFont); m_hFont = nullptr; }
+    if (m_hMonoFont) { DeleteObject(m_hMonoFont); m_hMonoFont = nullptr; }
+    if (m_hBoldFont) { DeleteObject(m_hBoldFont); m_hBoldFont = nullptr; }
+    if (m_hSmallFont) { DeleteObject(m_hSmallFont); m_hSmallFont = nullptr; }
+    if (m_hCardBrush) { DeleteObject(m_hCardBrush); m_hCardBrush = nullptr; }
+    if (m_hBackgroundBrush) { DeleteObject(m_hBackgroundBrush); m_hBackgroundBrush = nullptr; }
 
     if (m_gdiplusToken != 0) {
         Gdiplus::GdiplusShutdown(m_gdiplusToken);
@@ -499,215 +463,46 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_COMMAND:
-        if (lParam == 0) {
-            OnMenuCommand(LOWORD(wParam));
-        } else {
-            OnCommand(LOWORD(wParam), HIWORD(wParam));
+        {
+            HWND source = reinterpret_cast<HWND>(lParam);
+            if (source == nullptr || source == m_hHelpButton) {
+                OnMenuCommand(LOWORD(wParam));
+            } else {
+                OnCommand(LOWORD(wParam), HIWORD(wParam), source);
+            }
         }
         return 0;
 
-    case WM_MEASUREITEM:
-        {
-            MEASUREITEMSTRUCT* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
-            if (!mis || mis->CtlType != ODT_MENU) {
-                break;
+    case WM_NOTIFY:
+        if (const auto* regexChange = wcw::DecodeCheckChangedNotification(lParam, m_hRegexCheckbox)) {
+            m_useRegex = regexChange->checked;
+            UpdatePreview();
+            if (m_useRegex) {
+                FocusTextBox(m_hPatternEdit);
+                ShowSuggestions(m_hPatternEdit, true);
+            } else {
+                HideSuggestions();
             }
-
-            if (mis->itemID == ID_MENU_HELP_SEPARATOR) {
-                mis->itemWidth = 60;
-                mis->itemHeight = 10;
-                return TRUE;
-            }
-
-            const wchar_t* text = GetMenuItemText(mis->itemID, mis->itemData);
-            if (!text) {
-                break;
-            }
-
-            HDC hdc = GetDC(m_hWnd);
-            if (!hdc) {
-                break;
-            }
-
-            HFONT hMenuFont = m_hFont ? m_hFont : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-            HFONT hOldFont = static_cast<HFONT>(SelectObject(hdc, hMenuFont));
-            SIZE textSize = {};
-            GetTextExtentPoint32W(hdc, text, static_cast<int>(wcslen(text)), &textSize);
-            mis->itemWidth = textSize.cx + 38;
-            mis->itemHeight = (textSize.cy + 10 > 26) ? (textSize.cy + 10) : 26;
-            SelectObject(hdc, hOldFont);
-            ReleaseDC(m_hWnd, hdc);
-            return TRUE;
+            return 0;
         }
-
-    case WM_DRAWITEM:
-        {
-            DRAWITEMSTRUCT* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
-            if (!dis) {
-                break;
-            }
-
-            if (dis->CtlType == ODT_MENU) {
-                if (dis->itemID == ID_MENU_HELP_SEPARATOR) {
-                    HBRUSH hBgBrush = CreateSolidBrush(RGB(45, 45, 45));
-                    FillRect(dis->hDC, &dis->rcItem, hBgBrush);
-                    DeleteObject(hBgBrush);
-
-                    HPEN hPen = CreatePen(PS_SOLID, 1, RGB(95, 95, 95));
-                    HPEN hOldPen = static_cast<HPEN>(SelectObject(dis->hDC, hPen));
-                    const int y = dis->rcItem.top + ((dis->rcItem.bottom - dis->rcItem.top) / 2);
-                    const int padding = 12;
-                    MoveToEx(dis->hDC, dis->rcItem.left + padding, y, nullptr);
-                    LineTo(dis->hDC, dis->rcItem.right - padding, y);
-                    SelectObject(dis->hDC, hOldPen);
-                    DeleteObject(hPen);
-                    return TRUE;
-                }
-
-                const wchar_t* text = GetMenuItemText(dis->itemID, dis->itemData);
-                if (text) {
-                    const bool isSelected = (dis->itemState & ODS_SELECTED) != 0;
-                    const bool isDisabled = (dis->itemState & ODS_DISABLED) != 0;
-
-                    HBRUSH hBgBrush = CreateSolidBrush(isSelected ? RGB(68, 68, 68) : RGB(45, 45, 45));
-                    FillRect(dis->hDC, &dis->rcItem, hBgBrush);
-                    DeleteObject(hBgBrush);
-
-                    if (isSelected) {
-                        HPEN hPen = CreatePen(PS_SOLID, 1, RGB(85, 85, 85));
-                        HPEN hOldPen = static_cast<HPEN>(SelectObject(dis->hDC, hPen));
-                        HBRUSH hOldBrush = static_cast<HBRUSH>(SelectObject(dis->hDC, GetStockObject(NULL_BRUSH)));
-                        Rectangle(dis->hDC, dis->rcItem.left, dis->rcItem.top, dis->rcItem.right, dis->rcItem.bottom);
-                        SelectObject(dis->hDC, hOldBrush);
-                        SelectObject(dis->hDC, hOldPen);
-                        DeleteObject(hPen);
-                    }
-
-                    HFONT hMenuFont = m_hFont ? m_hFont : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-                    HFONT hOldFont = static_cast<HFONT>(SelectObject(dis->hDC, hMenuFont));
-                    SetBkMode(dis->hDC, TRANSPARENT);
-                    SetTextColor(dis->hDC, isDisabled ? RGB(150, 150, 150) : RGB(255, 255, 255));
-
-                    RECT textRect = dis->rcItem;
-                    textRect.left += 14;
-                    DrawTextW(dis->hDC, text, -1, &textRect, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-                    SelectObject(dis->hDC, hOldFont);
-                    return TRUE;
-                }
-                break;
-            }
-
-            if (dis->CtlType != ODT_BUTTON) {
-                break;
-            }
-
-            if (dis->CtlID == ID_REGEX_CHECKBOX || dis->CtlID == ID_IGNORE_CASE_CHECKBOX) {
-                wchar_t text[256] = {};
-                GetWindowTextW(dis->hwndItem, text, 256);
-                const bool isPressed = m_pressedControl == dis->hwndItem || (dis->itemState & ODS_SELECTED) != 0;
-                const bool hasFocus = (dis->itemState & ODS_FOCUS) != 0;
-                const bool enabled = (dis->itemState & ODS_DISABLED) == 0;
-                const bool isHot = m_hoveredControl == dis->hwndItem;
-                const bool checked = (dis->CtlID == ID_REGEX_CHECKBOX) ? m_useRegex : m_ignoreCase;
-                UiRenderer::DrawCustomCheckbox(dis->hDC, dis->hwndItem, text, checked, isHot, isPressed, enabled, hasFocus);
-                return TRUE;
-            }
-
-            wchar_t text[256] = {};
-            GetWindowTextW(dis->hwndItem, text, 256);
-            const bool isPressed = m_pressedControl == dis->hwndItem || (dis->itemState & ODS_SELECTED) != 0;
-            float hoverAlpha = 0.0f;
-            auto hoverIt = m_buttonHoverAlpha.find(dis->hwndItem);
-            if (hoverIt != m_buttonHoverAlpha.end()) {
-                hoverAlpha = hoverIt->second;
-            }
-            UiRenderer::DrawCustomButton(dis->hDC, dis->hwndItem, text, isPressed, hoverAlpha);
-            return TRUE;
-        }
-
-    case WM_MOUSEMOVE:
-        {
-            TRACKMOUSEEVENT tme = {};
-            tme.cbSize = sizeof(tme);
-            tme.dwFlags = TME_LEAVE;
-            tme.hwndTrack = m_hWnd;
-            TrackMouseEvent(&tme);
-
-            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-            UpdateHoverState(pt);
-        }
-        return 0;
-
-    case WM_MOUSEWHEEL:
-        if (HandlePreviewMouseWheel(wParam, lParam)) {
+        if (const auto* caseChange = wcw::DecodeCheckChangedNotification(lParam, m_hIgnoreCaseCheckbox)) {
+            m_ignoreCase = caseChange->checked;
+            UpdatePreview();
+            HideSuggestions();
             return 0;
         }
         break;
 
-    case WM_SETCURSOR:
-        if (LOWORD(lParam) == HTCLIENT) {
-            POINT cursorPos = {};
-            GetCursorPos(&cursorPos);
-            ScreenToClient(m_hWnd, &cursorPos);
-            UpdateHoverState(cursorPos);
-        }
-        return DefWindowProc(m_hWnd, message, wParam, lParam);
-
-    case WM_MOUSELEAVE:
-        if (m_hoveredControl) {
-            HWND oldHovered = m_hoveredControl;
-            m_hoveredControl = nullptr;
-            InvalidateRect(oldHovered, nullptr, TRUE);
-        }
-        for (auto& pair : m_buttonHoverAlpha) {
-            pair.second = 0.0f;
-        }
-        return 0;
-
-    case WM_LBUTTONDOWN:
-        {
-            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-            if (IsPointInControl(m_hBrowseButton, pt)) {
-                m_pressedControl = m_hBrowseButton;
-            } else if (IsPointInControl(m_hRenameButton, pt)) {
-                m_pressedControl = m_hRenameButton;
-            } else if (IsPointInControl(m_hHelpButton, pt)) {
-                m_pressedControl = m_hHelpButton;
-            } else if (IsPointInControl(m_hRegexCheckbox, pt)) {
-                m_pressedControl = m_hRegexCheckbox;
-            } else if (IsPointInControl(m_hIgnoreCaseCheckbox, pt)) {
-                m_pressedControl = m_hIgnoreCaseCheckbox;
-            } else {
-                m_pressedControl = nullptr;
-            }
-
-            if (m_pressedControl) {
-                InvalidateRect(m_pressedControl, nullptr, TRUE);
-            }
-        }
-        return 0;
-
-    case WM_LBUTTONUP:
-        if (m_pressedControl) {
-            HWND oldPressed = m_pressedControl;
-            m_pressedControl = nullptr;
-            InvalidateRect(oldPressed, nullptr, TRUE);
-        }
-        return 0;
-
     case WM_CTLCOLORSTATIC:
         {
             HDC hdc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(hdc, RGB(228, 231, 236));
-            SetBkColor(hdc, RGB(45, 45, 45));
-            return reinterpret_cast<INT_PTR>(m_hCardBrush);
-        }
-
-    case WM_CTLCOLOREDIT:
-        {
-            HDC hdc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(hdc, RGB(243, 244, 246));
-            SetBkColor(hdc, RGB(45, 45, 45));
+            HWND ctl = reinterpret_cast<HWND>(lParam);
+            if (ctl == m_hStatusLabel) {
+                SetTextColor(hdc, AppTheme::ToColorRef(m_statusIsError ? AppTheme::Danger : AppTheme::TextMuted));
+            } else {
+                SetTextColor(hdc, AppTheme::ToColorRef(AppTheme::TextMuted));
+            }
+            SetBkColor(hdc, AppTheme::ToColorRef(AppTheme::CardBg));
             return reinterpret_cast<INT_PTR>(m_hCardBrush);
         }
 
@@ -716,11 +511,6 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
 
     case WM_PAINT:
         OnPaint();
-        UiRenderer::DrawEditBorder(m_hWnd, m_hFolderEdit);
-        UiRenderer::DrawEditBorder(m_hWnd, m_hPatternEdit);
-        UiRenderer::DrawEditBorder(m_hWnd, m_hReplacementEdit);
-        UiRenderer::DrawEditBorder(m_hWnd, m_hCurrentPreview);
-        UiRenderer::DrawEditBorder(m_hWnd, m_hResultPreview);
         return 0;
 
     case WM_SIZE:
@@ -743,7 +533,7 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_TIMER:
         if (wParam == SUGGESTION_TIMER_ID) {
             KillTimer(m_hWnd, SUGGESTION_TIMER_ID);
-            ShowSuggestions(GetFocus());
+            ShowSuggestions(ResolveTextBox(GetFocus()), false);
             return 0;
         }
         if (wParam == EXPLORER_SYNC_TIMER_ID) {
@@ -767,361 +557,117 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
 
     case WM_DESTROY:
         StopFolderWatcher();
+        HideSuggestions();
         PostQuitMessage(0);
         return 0;
     }
 
     return DefWindowProc(m_hWnd, message, wParam, lParam);
 }
+
 void Application::CreateControls() {
-    m_hFont = CreateFont(
-        -15,
-        0,
-        0,
-        0,
-        FW_NORMAL,
-        FALSE,
-        FALSE,
-        FALSE,
-        DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_SWISS,
-        L"Segoe UI"
-    );
+    m_hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    m_hBoldFont = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    m_hSmallFont = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    m_hMonoFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        FIXED_PITCH | FF_MODERN, L"Consolas");
 
-    m_hMonoFont = CreateFont(
-        -15,
-        0,
-        0,
-        0,
-        FW_NORMAL,
-        FALSE,
-        FALSE,
-        FALSE,
-        DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY,
-        FIXED_PITCH | FF_MODERN,
-        L"Consolas"
-    );
+    auto makeLabel = [&](const wchar_t* text) {
+        HWND lbl = CreateWindowExW(0, L"STATIC", text, WS_VISIBLE | WS_CHILD | SS_CENTERIMAGE,
+            0, 0, 0, 0, m_hWnd, nullptr, m_hInstance, nullptr);
+        SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFont), FALSE);
+        return lbl;
+    };
 
-    m_hFolderLabel = CreateWindowEx(
-        0,
-        L"STATIC",
-        L"Папка:",
-        WS_VISIBLE | WS_CHILD,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        nullptr,
-        m_hInstance,
-        nullptr
-    );
+    m_hFolderLabel = makeLabel(L"Папка:");
+    m_hPatternLabel = makeLabel(L"Паттерн:");
+    m_hReplacementLabel = makeLabel(L"Замена:");
+    m_hStatusLabel = makeLabel(L"");
 
-    m_hFolderEdit = CreateWindowEx(
-        0,
-        L"EDIT",
-        L"",
-        WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        reinterpret_cast<HMENU>(ID_FOLDER_EDIT),
-        m_hInstance,
-        nullptr
-    );
+    auto makeTextBox = [&](int id, const wchar_t* placeholder, const wchar_t* accName) {
+        wcw::TextBoxOptions opts;
+        opts.parent = m_hWnd;
+        opts.id = id;
+        opts.style = WS_VISIBLE;
+        opts.placeholder = placeholder;
+        opts.accessibleName = accName;
+        opts.appearance = AppTheme::TextBoxOnCard();
+        HWND tb = wcw::CreateTextBox(opts);
+        if (HWND inner = GetInnerEdit(tb)) {
+            SetWindowSubclass(inner, TextEditSubclassProc, TEXT_CONTEXT_SUBCLASS_ID, reinterpret_cast<DWORD_PTR>(this));
+        }
+        return tb;
+    };
 
-    m_hBrowseButton = CreateWindowEx(
-        0,
-        L"BUTTON",
-        L"Обзор...",
-        WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        reinterpret_cast<HMENU>(ID_BROWSE_BUTTON),
-        m_hInstance,
-        nullptr
-    );
+    m_hFolderEdit = makeTextBox(ID_FOLDER_EDIT, L"Путь к папке...", L"Папка");
+    m_hPatternEdit = makeTextBox(ID_PATTERN_EDIT, L"Текст или regex (Ctrl+Space — подсказки)", L"Паттерн");
+    m_hReplacementEdit = makeTextBox(ID_REPLACEMENT_EDIT, L"Шаблон замены, например: Клоны $1$2", L"Шаблон замены");
 
-    m_hPatternLabel = CreateWindowEx(
-        0,
-        L"STATIC",
-        L"Паттерн:",
-        WS_VISIBLE | WS_CHILD,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        nullptr,
-        m_hInstance,
-        nullptr
-    );
+    auto makeButton = [&](int id, const wchar_t* text, const wcw::StyleOverride& style) {
+        wcw::ButtonOptions opts;
+        opts.parent = m_hWnd;
+        opts.id = id;
+        opts.style = WS_VISIBLE;
+        opts.text = text;
+        opts.appearance = style;
+        return wcw::CreateButton(opts);
+    };
 
-    m_hPatternEdit = CreateWindowEx(
-        0,
-        L"EDIT",
-        L"",
-        WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        reinterpret_cast<HMENU>(ID_PATTERN_EDIT),
-        m_hInstance,
-        nullptr
-    );
+    m_hBrowseButton = makeButton(ID_BROWSE_BUTTON, L"Обзор…", AppTheme::SecondaryButtonOnCard());
+    m_hPatternSuggestionsButton = makeButton(ID_PATTERN_SUGGESTIONS, L"Подсказки", AppTheme::SecondaryButtonOnCard());
+    m_hReplacementSuggestionsButton = makeButton(ID_REPLACEMENT_SUGGESTIONS, L"Подсказки", AppTheme::SecondaryButtonOnCard());
+    m_hRenameButton = makeButton(ID_RENAME_BUTTON, L"Переименовать", AppTheme::AccentButtonOnCard());
 
-    m_hReplacementLabel = CreateWindowEx(
-        0,
-        L"STATIC",
-        L"Шаблон замены:",
-        WS_VISIBLE | WS_CHILD,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        nullptr,
-        m_hInstance,
-        nullptr
-    );
+    wcw::MenuButtonOptions helpOpts;
+    helpOpts.parent = m_hWnd;
+    helpOpts.id = ID_HELP_BUTTON;
+    helpOpts.style = WS_VISIBLE;
+    helpOpts.text = L"Справка";
+    helpOpts.appearance = AppTheme::SecondaryButtonOnCard();
+    helpOpts.items = {
+        { ID_MENU_HELP_HOTKEYS, L"Горячие клавиши", L"" },
+        { 0, L"", L"", {}, {}, true, false, true },
+        { ID_MENU_HELP_ABOUT, L"О программе", L"" }
+    };
+    m_hHelpButton = wcw::CreateMenuButton(helpOpts);
 
-    m_hReplacementEdit = CreateWindowEx(
-        0,
-        L"EDIT",
-        L"",
-        WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        reinterpret_cast<HMENU>(ID_REPLACEMENT_EDIT),
-        m_hInstance,
-        nullptr
-    );
+    auto makeCheckbox = [&](int id, const wchar_t* text) {
+        wcw::CheckableOptions opts;
+        opts.parent = m_hWnd;
+        opts.id = id;
+        opts.style = WS_VISIBLE;
+        opts.text = text;
+        opts.checked = false;
+        opts.appearance = AppTheme::CheckboxOnCard();
+        return wcw::CreateCheckbox(opts);
+    };
 
-    m_hRegexCheckbox = CreateWindowEx(
-        0,
-        L"BUTTON",
-        L"Использовать regex",
-        WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX | BS_OWNERDRAW,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        reinterpret_cast<HMENU>(ID_REGEX_CHECKBOX),
-        m_hInstance,
-        nullptr
-    );
+    m_hRegexCheckbox = makeCheckbox(ID_REGEX_CHECKBOX, L"Использовать regex");
+    m_hIgnoreCaseCheckbox = makeCheckbox(ID_IGNORE_CASE_CHECKBOX, L"Игнорировать регистр");
 
-    m_hIgnoreCaseCheckbox = CreateWindowEx(
-        0,
-        L"BUTTON",
-        L"Игнорировать регистр",
-        WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX | BS_OWNERDRAW,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        reinterpret_cast<HMENU>(ID_IGNORE_CASE_CHECKBOX),
-        m_hInstance,
-        nullptr
-    );
+    m_previewTable.Create(m_hWnd, ID_PREVIEW_TABLE, m_hInstance, m_hFont, m_hMonoFont);
 
-    m_hRenameButton = CreateWindowEx(
-        0,
-        L"BUTTON",
-        L"Переименовать",
-        WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        reinterpret_cast<HMENU>(ID_RENAME_BUTTON),
-        m_hInstance,
-        nullptr
-    );
+    auto attachTip = [](HWND target, const wchar_t* text) {
+        if (!target) return;
+        wcw::TooltipOptions tip;
+        tip.text = text;
+        tip.maxWidthDip = 380;
+        wcw::AttachTooltip(target, tip);
+    };
 
-    m_hHelpButton = CreateWindowEx(
-        0,
-        L"BUTTON",
-        L"Справка",
-        WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        reinterpret_cast<HMENU>(ID_HELP_BUTTON),
-        m_hInstance,
-        nullptr
-    );
-
-    m_hStatusLabel = CreateWindowEx(
-        0,
-        L"STATIC",
-        L"",
-        WS_VISIBLE | WS_CHILD,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        nullptr,
-        m_hInstance,
-        nullptr
-    );
-
-    m_hCurrentLabel = CreateWindowEx(
-        0,
-        L"STATIC",
-        L"Элементы с совпадением",
-        WS_VISIBLE | WS_CHILD,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        nullptr,
-        m_hInstance,
-        nullptr
-    );
-
-    m_hResultLabel = CreateWindowEx(
-        0,
-        L"STATIC",
-        L"После замены",
-        WS_VISIBLE | WS_CHILD,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        nullptr,
-        m_hInstance,
-        nullptr
-    );
-
-    m_hCurrentPreview = CreateWindowEx(
-        0,
-        L"EDIT",
-        L"",
-        WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_AUTOVSCROLL | ES_MULTILINE | ES_READONLY,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        reinterpret_cast<HMENU>(ID_CURRENT_PREVIEW),
-        m_hInstance,
-        nullptr
-    );
-
-    m_hResultPreview = CreateWindowEx(
-        0,
-        L"EDIT",
-        L"",
-        WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_AUTOVSCROLL | ES_MULTILINE | ES_READONLY,
-        0,
-        0,
-        0,
-        0,
-        m_hWnd,
-        reinterpret_cast<HMENU>(ID_RESULT_PREVIEW),
-        m_hInstance,
-        nullptr
-    );
-
-    SetWindowSubclass(m_hFolderEdit, TextEditSubclassProc, TEXT_CONTEXT_SUBCLASS_ID, reinterpret_cast<DWORD_PTR>(this));
-    SetWindowSubclass(m_hPatternEdit, TextEditSubclassProc, TEXT_CONTEXT_SUBCLASS_ID, reinterpret_cast<DWORD_PTR>(this));
-    SetWindowSubclass(m_hReplacementEdit, TextEditSubclassProc, TEXT_CONTEXT_SUBCLASS_ID, reinterpret_cast<DWORD_PTR>(this));
-    SetWindowSubclass(m_hCurrentPreview, TextEditSubclassProc, TEXT_CONTEXT_SUBCLASS_ID, reinterpret_cast<DWORD_PTR>(this));
-    SetWindowSubclass(m_hResultPreview, TextEditSubclassProc, TEXT_CONTEXT_SUBCLASS_ID, reinterpret_cast<DWORD_PTR>(this));
-
-    m_hPatternSuggestionsButton = CreateWindowExW(0, L"BUTTON", L"Подсказки", WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        0, 0, 0, 0, m_hWnd, reinterpret_cast<HMENU>(ID_PATTERN_SUGGESTIONS), m_hInstance, nullptr);
-    m_hReplacementSuggestionsButton = CreateWindowExW(0, L"BUTTON", L"Подсказки", WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        0, 0, 0, 0, m_hWnd, reinterpret_cast<HMENU>(ID_REPLACEMENT_SUGGESTIONS), m_hInstance, nullptr);
-    EnableWindow(m_hPatternSuggestionsButton, FALSE);
-
-    SendMessage(m_hRegexCheckbox, BM_SETCHECK, BST_UNCHECKED, 0);
-    SendMessage(m_hIgnoreCaseCheckbox, BM_SETCHECK, BST_UNCHECKED, 0);
-
-    EnumChildWindows(
-        m_hWnd,
-        [](HWND child, LPARAM fontParam) -> BOOL {
-            SendMessage(child, WM_SETFONT, fontParam, MAKELPARAM(FALSE, 0));
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(m_hFont)
-    );
-
-    SendMessage(m_hCurrentPreview, WM_SETFONT, reinterpret_cast<WPARAM>(m_hMonoFont), MAKELPARAM(FALSE, 0));
-    SendMessage(m_hResultPreview, WM_SETFONT, reinterpret_cast<WPARAM>(m_hMonoFont), MAKELPARAM(FALSE, 0));
-
-    m_buttonHoverAlpha[m_hBrowseButton] = 0.0f;
-    m_buttonHoverAlpha[m_hRenameButton] = 0.0f;
-    m_buttonHoverAlpha[m_hHelpButton] = 0.0f;
-    m_buttonHoverAlpha[m_hPatternSuggestionsButton] = 0.0f;
-    m_buttonHoverAlpha[m_hReplacementSuggestionsButton] = 0.0f;
-
-    m_tooltil = std::make_unique<ToolTip>();
-    if (m_tooltil->Initialize(m_hWnd)) {
-        m_tooltil->SetStyle(m_hFont, RGB(45, 45, 45), RGB(235, 235, 235));
-
-        const std::wstring patternTooltip = L"Текст или regex-шаблон. В режиме regex: Ctrl+Space — предложения по именам в папке с объяснением и примером.";
-        const std::wstring replacementTooltip =
-            L"Текст замены. Оставьте пустым, чтобы удалить найденный паттерн.\r\n"
-            L"{n} — счётчик с 1, {n:03} — 001, 002…; $1 — группа regex. Ctrl+Space — подсказки.\r\n"
-            L"С пустым паттерном: <text — в начало, >text — в конец; текст с {n} заменяет имя, сохраняя расширение.";
-
-        m_tooltil->AddTool(m_hPatternLabel, patternTooltip);
-        m_tooltil->AddTool(m_hPatternEdit, patternTooltip);
-        m_tooltil->AddTool(m_hReplacementLabel, replacementTooltip);
-        m_tooltil->AddTool(m_hReplacementEdit, replacementTooltip);
-        m_tooltil->AddTool(m_hPatternSuggestionsButton, L"Подобрать regex по именам в выбранной папке. Сначала включите «Использовать regex».");
-        m_tooltil->AddTool(m_hReplacementSuggestionsButton, L"Вставить счётчик или группу regex в позицию курсора (Ctrl+Space).");
-    } else {
-        m_tooltil.reset();
-    }
-}
-
-void Application::CreateHelpMenu() {
-    if (m_hHelpMenu) {
-        DestroyMenu(m_hHelpMenu);
-        m_hHelpMenu = nullptr;
-    }
-
-    m_hHelpMenu = CreatePopupMenu();
-    if (!m_hHelpMenu) {
-        return;
-    }
-
-    AppendMenuW(m_hHelpMenu, MF_OWNERDRAW, ID_MENU_HELP_HOTKEYS, GetMenuItemText(ID_MENU_HELP_HOTKEYS, 0));
-    AppendMenuW(m_hHelpMenu, MF_OWNERDRAW, ID_MENU_HELP_SEPARATOR, L"");
-    AppendMenuW(m_hHelpMenu, MF_OWNERDRAW, ID_MENU_HELP_ABOUT, GetMenuItemText(ID_MENU_HELP_ABOUT, 0));
-
-    MENUINFO popupMenuInfo = {};
-    popupMenuInfo.cbSize = sizeof(MENUINFO);
-    popupMenuInfo.fMask = MIM_BACKGROUND;
-    popupMenuInfo.hbrBack = m_hCardBrush;
-    SetMenuInfo(m_hHelpMenu, &popupMenuInfo);
+    attachTip(m_hPatternSuggestionsButton, L"Умный подбор шаблона по файлам в папке (Ctrl+Space). Regex включится автоматически.");
+    attachTip(m_hReplacementSuggestionsButton, L"Готовые шаблоны замены, счётчики {n} и группы regex (Ctrl+Space).");
+    attachTip(m_hPatternEdit, L"Текст или regex-шаблон. Нажмите «Подсказки» или Ctrl+Space для автоподбора по файлам в папке.");
+    attachTip(m_hReplacementEdit,
+        L"Текст замены. Оставьте пустым, чтобы удалить найденный паттерн.\n"
+        L"{n} — счётчик с 1, {n:02} — 01, 02…; $1 — группа regex. Ctrl+Space — шаблоны и токены.");
 }
 
 void Application::OnResize(int width, int height) {
@@ -1129,63 +675,55 @@ void Application::OnResize(int width, int height) {
         return;
     }
 
-    const int outerMargin = 12;
+    const int outerMargin = 14;
     const int cardPadding = 16;
     const int cardGap = 12;
 
     const int formCardTop = outerMargin;
-    const int formCardHeight = 250;
+    const int formCardHeight = 232;
     const int formCardBottom = formCardTop + formCardHeight;
     const int previewCardTop = formCardBottom + cardGap;
     const int previewCardBottom = height - outerMargin;
 
     const int contentLeft = outerMargin + cardPadding;
     const int contentRight = width - outerMargin - cardPadding;
-    const int labelWidth = 150;
+    const int labelWidth = 104;
     const int controlLeft = contentLeft + labelWidth;
-    const int rowSpacing = 38;
-    const int rowTop = formCardTop + 22;
-    const int editHeight = 26;
+    const int rowSpacing = 42;
+    const int rowTop = formCardTop + 18;
+    const int controlHeight = 32;
 
-    const int browseWidth = 120;
-    const int browseLeft = contentRight - browseWidth;
-    const int folderEditWidth = std::max(140, browseLeft - 10 - controlLeft);
+    const int sideBtnWidth = 114;
+    const int sideBtnGap = 10;
+    const int sideBtnLeft = contentRight - sideBtnWidth;
+    const int inputWidth = (std::max)(160, sideBtnLeft - sideBtnGap - controlLeft);
 
-    MoveWindow(m_hFolderLabel, contentLeft, rowTop + 3, labelWidth - 8, 22, TRUE);
-    MoveWindow(m_hFolderEdit, controlLeft, rowTop, folderEditWidth, editHeight, TRUE);
-    MoveWindow(m_hBrowseButton, browseLeft, rowTop - 1, browseWidth, 30, TRUE);
+    MoveWindow(m_hFolderLabel, contentLeft, rowTop, labelWidth - 8, controlHeight, TRUE);
+    MoveWindow(m_hFolderEdit, controlLeft, rowTop, inputWidth, controlHeight, TRUE);
+    MoveWindow(m_hBrowseButton, sideBtnLeft, rowTop, sideBtnWidth, controlHeight, TRUE);
 
-    MoveWindow(m_hPatternLabel, contentLeft, rowTop + rowSpacing + 3, labelWidth - 8, 22, TRUE);
-    MoveWindow(m_hPatternEdit, controlLeft, rowTop + rowSpacing, contentRight - controlLeft - 110, editHeight, TRUE);
-    MoveWindow(m_hPatternSuggestionsButton, contentRight - 100, rowTop + rowSpacing - 1, 100, 28, TRUE);
+    MoveWindow(m_hPatternLabel, contentLeft, rowTop + rowSpacing, labelWidth - 8, controlHeight, TRUE);
+    MoveWindow(m_hPatternEdit, controlLeft, rowTop + rowSpacing, inputWidth, controlHeight, TRUE);
+    MoveWindow(m_hPatternSuggestionsButton, sideBtnLeft, rowTop + rowSpacing, sideBtnWidth, controlHeight, TRUE);
 
-    MoveWindow(m_hReplacementLabel, contentLeft, rowTop + rowSpacing * 2 + 3, labelWidth - 8, 22, TRUE);
-    MoveWindow(m_hReplacementEdit, controlLeft, rowTop + rowSpacing * 2, contentRight - controlLeft - 110, editHeight, TRUE);
-    MoveWindow(m_hReplacementSuggestionsButton, contentRight - 100, rowTop + rowSpacing * 2 - 1, 100, 28, TRUE);
+    MoveWindow(m_hReplacementLabel, contentLeft, rowTop + rowSpacing * 2, labelWidth - 8, controlHeight, TRUE);
+    MoveWindow(m_hReplacementEdit, controlLeft, rowTop + rowSpacing * 2, inputWidth, controlHeight, TRUE);
+    MoveWindow(m_hReplacementSuggestionsButton, sideBtnLeft, rowTop + rowSpacing * 2, sideBtnWidth, controlHeight, TRUE);
 
-    const int actionRowY = rowTop + rowSpacing * 3;
-    MoveWindow(m_hRegexCheckbox, controlLeft, actionRowY, 210, 26, TRUE);
-    MoveWindow(m_hIgnoreCaseCheckbox, controlLeft + 216, actionRowY, 220, 26, TRUE);
-    MoveWindow(m_hRenameButton, contentRight - 155, actionRowY - 1, 155, 30, TRUE);
-    MoveWindow(m_hHelpButton, contentRight - 155, actionRowY + 34, 155, 28, TRUE);
+    const int actionRowY = rowTop + rowSpacing * 3 + 2;
+    MoveWindow(m_hRegexCheckbox, contentLeft, actionRowY + 2, 188, 28, TRUE);
+    MoveWindow(m_hIgnoreCaseCheckbox, contentLeft + 198, actionRowY + 2, 204, 28, TRUE);
 
-    MoveWindow(m_hStatusLabel, contentLeft, actionRowY + 68, contentRight - contentLeft, 22, TRUE);
+    const int renameBtnWidth = 152;
+    const int helpBtnWidth = 114;
+    MoveWindow(m_hRenameButton, contentRight - renameBtnWidth, actionRowY, renameBtnWidth, controlHeight, TRUE);
+    MoveWindow(m_hHelpButton, contentRight - renameBtnWidth - 10 - helpBtnWidth, actionRowY, helpBtnWidth, controlHeight, TRUE);
 
-    const int previewInnerLeft = outerMargin + cardPadding;
-    const int previewInnerRight = width - outerMargin - cardPadding;
-    const int previewTitleReserve = 40;
-    const int headerY = previewCardTop + previewTitleReserve;
-    const int columnGap = 12;
-    const int columnWidth = std::max(180, (previewInnerRight - previewInnerLeft - columnGap) / 2);
-    const int rightColumnLeft = previewInnerRight - columnWidth;
+    MoveWindow(m_hStatusLabel, contentLeft, actionRowY + 42, contentRight - contentLeft, 22, TRUE);
 
-    MoveWindow(m_hCurrentLabel, previewInnerLeft, headerY, columnWidth, 22, TRUE);
-    MoveWindow(m_hResultLabel, rightColumnLeft, headerY, columnWidth, 22, TRUE);
-
-    const int previewTop = headerY + 24;
-    const int previewHeight = std::max(120, previewCardBottom - cardPadding - previewTop);
-    MoveWindow(m_hCurrentPreview, previewInnerLeft, previewTop, columnWidth, previewHeight, TRUE);
-    MoveWindow(m_hResultPreview, rightColumnLeft, previewTop, columnWidth, previewHeight, TRUE);
+    const int previewTop = previewCardTop + 40;
+    const int previewHeight = (std::max)(120, previewCardBottom - cardPadding - previewTop);
+    m_previewTable.SetBounds(contentLeft, previewTop, contentRight - contentLeft, previewHeight);
 
     InvalidateRect(m_hWnd, nullptr, TRUE);
 }
@@ -1198,8 +736,8 @@ void Application::OnPaint() {
     GetClientRect(m_hWnd, &clientRect);
     UiRenderer::DrawBackground(hdc, clientRect);
 
-    const int outerMargin = 12;
-    const int formCardHeight = 250;
+    const int outerMargin = 14;
+    const int formCardHeight = 232;
     const int formCardTop = outerMargin;
     const int formCardBottom = formCardTop + formCardHeight;
     const int previewCardTop = formCardBottom + 12;
@@ -1219,21 +757,15 @@ void Application::OnPaint() {
     };
 
     UiRenderer::DrawCard(hdc, formCard);
-    UiRenderer::DrawCard(hdc, previewCard, L"Предпросмотр");
+    UiRenderer::DrawCard(hdc, previewCard, L"Предпросмотр", m_previewBadgeText, m_previewBadgeColor);
 
     EndPaint(m_hWnd, &ps);
 }
 
-void Application::OnCommand(UINT controlId, UINT notifyCode) {
+void Application::OnCommand(UINT controlId, UINT notifyCode, HWND sourceControl) {
+    UNREFERENCED_PARAMETER(sourceControl);
     if (m_applyingSuggestion) return;
-    if (notifyCode == EN_SETFOCUS && (controlId == ID_PATTERN_EDIT || controlId == ID_REPLACEMENT_EDIT)) {
-        ScheduleSuggestions();
-        return;
-    }
-    if (notifyCode == EN_KILLFOCUS && (controlId == ID_PATTERN_EDIT || controlId == ID_REPLACEMENT_EDIT)) {
-        HideSuggestions();
-        return;
-    }
+
     if (notifyCode == EN_CHANGE) {
         if (controlId == ID_FOLDER_EDIT || controlId == ID_PATTERN_EDIT || controlId == ID_REPLACEMENT_EDIT) {
             UpdatePreview();
@@ -1251,43 +783,31 @@ void Application::OnCommand(UINT controlId, UINT notifyCode) {
     case ID_REPLACEMENT_SUGGESTIONS:
         {
             HWND target = controlId == ID_PATTERN_SUGGESTIONS ? m_hPatternEdit : m_hReplacementEdit;
-            SetFocus(target);
-            ShowSuggestions(target);
+            FocusTextBox(target);
+            ShowSuggestions(target, true);
         }
         break;
     case ID_BROWSE_BUTTON:
         SelectFolder();
         break;
-
     case ID_REGEX_CHECKBOX:
-        m_useRegex = !m_useRegex;
-        SendMessage(m_hRegexCheckbox, BM_SETCHECK, m_useRegex ? BST_CHECKED : BST_UNCHECKED, 0);
-        InvalidateRect(m_hRegexCheckbox, nullptr, TRUE);
+        SetUseRegex(!m_useRegex);
         UpdatePreview();
-        EnableWindow(m_hPatternSuggestionsButton, m_useRegex);
         if (m_useRegex) {
-            SetFocus(m_hPatternEdit);
-            ShowSuggestions(m_hPatternEdit);
+            FocusTextBox(m_hPatternEdit);
+            ShowSuggestions(m_hPatternEdit, true);
         } else {
             HideSuggestions();
         }
         break;
     case ID_IGNORE_CASE_CHECKBOX:
-        m_ignoreCase = !m_ignoreCase;
-        SendMessage(m_hIgnoreCaseCheckbox, BM_SETCHECK, m_ignoreCase ? BST_CHECKED : BST_UNCHECKED, 0);
-        InvalidateRect(m_hIgnoreCaseCheckbox, nullptr, TRUE);
+        SetIgnoreCase(!m_ignoreCase);
         UpdatePreview();
         HideSuggestions();
         break;
-
     case ID_RENAME_BUTTON:
         RenameFiles();
         break;
-
-    case ID_HELP_BUTTON:
-        ShowHelpMenu();
-        break;
-
     default:
         break;
     }
@@ -1301,15 +821,22 @@ void Application::OnMenuCommand(UINT menuId) {
     case ID_MENU_HELP_ABOUT:
         ShowAboutWindow();
         break;
+    case ID_MENU_CONTEXT_COPY:
+        if (g_activeContextEdit) CopyEditSelectionToClipboard(g_activeContextEdit);
+        break;
+    case ID_MENU_CONTEXT_PASTE:
+        if (g_activeContextEdit) SendMessageW(g_activeContextEdit, WM_PASTE, 0, 0);
+        break;
+    case ID_MENU_CONTEXT_SELECT_ALL:
+        if (g_activeContextEdit) SendMessageW(g_activeContextEdit, EM_SETSEL, 0, -1);
+        break;
     default:
         break;
     }
 }
 
 bool Application::RegisterInfoWindowClass() {
-    if (m_infoWindowClassRegistered) {
-        return true;
-    }
+    if (m_infoWindowClassRegistered) return true;
 
     WNDCLASSEX wcex = {};
     wcex.cbSize = sizeof(wcex);
@@ -1331,9 +858,7 @@ bool Application::RegisterInfoWindowClass() {
 }
 
 bool Application::RegisterMessageWindowClass() {
-    if (m_messageWindowClassRegistered) {
-        return true;
-    }
+    if (m_messageWindowClassRegistered) return true;
 
     WNDCLASSEX wcex = {};
     wcex.cbSize = sizeof(wcex);
@@ -1354,54 +879,13 @@ bool Application::RegisterMessageWindowClass() {
     return true;
 }
 
-void Application::ShowHelpMenu() {
-    if (!m_hHelpMenu || !m_hHelpButton || !IsWindow(m_hHelpButton)) {
-        return;
-    }
-
-    RECT buttonRect = {};
-    GetWindowRect(m_hHelpButton, &buttonRect);
-
-    SetForegroundWindow(m_hWnd);
-    TrackPopupMenu(
-        m_hHelpMenu,
-        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON,
-        buttonRect.left,
-        buttonRect.bottom + 2,
-        0,
-        m_hWnd,
-        nullptr
-    );
-    PostMessage(m_hWnd, WM_NULL, 0, 0);
-}
-
 void Application::ShowTextContextMenu(HWND targetControl, LPARAM lParam) {
-    if (!targetControl || !IsWindow(targetControl)) {
-        return;
-    }
+    if (!targetControl || !IsWindow(targetControl)) return;
 
-    HMENU contextMenu = CreatePopupMenu();
-    if (!contextMenu) {
-        return;
-    }
-
-    AppendMenuW(contextMenu, MF_OWNERDRAW, ID_MENU_CONTEXT_COPY, GetMenuItemText(ID_MENU_CONTEXT_COPY, 0));
-
-    MENUINFO popupMenuInfo = {};
-    popupMenuInfo.cbSize = sizeof(MENUINFO);
-    popupMenuInfo.fMask = MIM_BACKGROUND;
-    popupMenuInfo.hbrBack = m_hCardBrush;
-    SetMenuInfo(contextMenu, &popupMenuInfo);
-
-    DWORD selectionStart = 0;
-    DWORD selectionEnd = 0;
-    SendMessageW(targetControl, EM_GETSEL, reinterpret_cast<WPARAM>(&selectionStart), reinterpret_cast<LPARAM>(&selectionEnd));
-    const bool hasSelection = selectionEnd > selectionStart;
+    const bool isReadOnly = (GetWindowLongPtrW(targetControl, GWL_STYLE) & ES_READONLY) != 0;
     const bool hasText = GetWindowTextLengthW(targetControl) > 0;
 
-    EnableMenuItem(contextMenu, ID_MENU_CONTEXT_COPY, MF_BYCOMMAND | (hasText ? MF_ENABLED : MF_GRAYED));
-
-    POINT popupPoint = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    POINT popupPoint = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
     if (popupPoint.x == -1 && popupPoint.y == -1) {
         if (!GetCaretPos(&popupPoint)) {
             RECT controlRect = {};
@@ -1413,92 +897,35 @@ void Application::ShowTextContextMenu(HWND targetControl, LPARAM lParam) {
         }
     }
 
-    HWND popupHostWindow = GetAncestor(targetControl, GA_ROOT);
-    if (!popupHostWindow || !IsWindow(popupHostWindow)) {
-        popupHostWindow = m_hWnd;
+    wcw::ContextMenuOptions menu;
+    menu.items.push_back({ ID_MENU_CONTEXT_COPY, L"Копировать", L"Ctrl+C", {}, {}, hasText });
+    if (!isReadOnly) {
+        menu.items.push_back({ ID_MENU_CONTEXT_PASTE, L"Вставить", L"Ctrl+V", {}, {}, IsClipboardFormatAvailable(CF_UNICODETEXT) != FALSE });
     }
-    SetForegroundWindow(popupHostWindow);
+    menu.items.push_back({ ID_MENU_CONTEXT_SELECT_ALL, L"Выделить всё", L"Ctrl+A", {}, {}, hasText });
 
-    HWND popupOwner = (m_hWnd && IsWindow(m_hWnd)) ? m_hWnd : popupHostWindow;
-    const UINT selectedCommand = TrackPopupMenu(
-        contextMenu,
-        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-        popupPoint.x,
-        popupPoint.y,
-        0,
-        popupOwner,
-        nullptr
-    );
-
-    if (selectedCommand == ID_MENU_CONTEXT_COPY && hasText) {
-        const int textLength = GetWindowTextLengthW(targetControl);
-        if (textLength > 0) {
-            std::wstring controlText(static_cast<size_t>(textLength) + 1, L'\0');
-            GetWindowTextW(targetControl, controlText.data(), textLength + 1);
-            controlText.resize(static_cast<size_t>(textLength));
-
-            std::wstring textToCopy = controlText;
-            if (hasSelection) {
-                size_t start = static_cast<size_t>(selectionStart);
-                size_t end = static_cast<size_t>(selectionEnd);
-                if (start > controlText.size()) {
-                    start = controlText.size();
-                }
-                if (end > controlText.size()) {
-                    end = controlText.size();
-                }
-                if (end < start) {
-                    end = start;
-                }
-                textToCopy = controlText.substr(start, end - start);
-            }
-
-            if (OpenClipboard(popupHostWindow)) {
-                EmptyClipboard();
-
-                const size_t bytes = (textToCopy.size() + 1) * sizeof(wchar_t);
-                HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-                if (memory) {
-                    void* memoryData = GlobalLock(memory);
-                    if (memoryData) {
-                        wcscpy_s(static_cast<wchar_t*>(memoryData), textToCopy.size() + 1, textToCopy.c_str());
-                        GlobalUnlock(memory);
-                        if (!SetClipboardData(CF_UNICODETEXT, memory)) {
-                            GlobalFree(memory);
-                        }
-                    } else {
-                        GlobalFree(memory);
-                    }
-                }
-
-                CloseClipboard();
-            }
-        }
-    }
-
-    DestroyMenu(contextMenu);
-    PostMessage(popupOwner, WM_NULL, 0, 0);
+    HWND owner = GetAncestor(targetControl, GA_ROOT);
+    if (!owner || !IsWindow(owner)) owner = m_hWnd;
+    g_activeContextEdit = targetControl;
+    wcw::ShowContextMenu(owner, popupPoint, menu);
+    g_activeContextEdit = nullptr;
 }
 
 void Application::ShowHotkeysWindow() {
     const std::wstring hotkeysText =
         L"Горячие клавиши:\r\n\r\n"
-        L"Ctrl+Space\t— подсказки в паттерне / замене\r\n"
+        L"Ctrl+Space\t— подсказки в паттерне / замене (работают и без regex)\r\n"
         L"В подсказках: ↑/↓ — выбор; Enter / двойной щелчок — вставить; Esc — закрыть\r\n"
-        L"{n} — счётчик с 1; {n:03} — 001, 002…; $1 — первая группа regex\r\n\r\n"
+        L"{n} — счётчик с 1; {n:02} — 01, 02…; $1 — первая группа regex\r\n\r\n"
         L"Tab\t— открыть выбор папки\r\n"
         L"Enter\t— запустить переименование\r\n"
         L"Esc\t— снять фокус с поля ввода\r\n"
-        L"Down\t— из поля Паттерн перейти в Шаблон замены\r\n"
-        L"Up\t— из поля Шаблон замены перейти в Паттерн\r\n"
+        L"Down\t— из поля Паттерн перейти в Замену\r\n"
+        L"Up\t— из поля Замена перейти в Паттерн\r\n"
+        L"Ctrl+C в таблице предпросмотра — скопировать выбранное имя\r\n"
         L"Буква/цифра вне полей\t— фокус в Паттерн и ввод символа";
 
-    CreateOrActivateInfoWindow(
-        InfoWindowKind::Hotkeys,
-        m_hHotkeysWindow,
-        GetMenuItemText(ID_MENU_HELP_HOTKEYS, 0),
-        hotkeysText
-    );
+    CreateOrActivateInfoWindow(InfoWindowKind::Hotkeys, m_hHotkeysWindow, L"Горячие клавиши", hotkeysText);
 }
 
 void Application::ShowAboutWindow() {
@@ -1510,25 +937,13 @@ void Application::ShowAboutWindow() {
     aboutText += L"\r\n";
     aboutText += L"Автор: laynholt\r\n\r\n";
     aboutText += L"Приложение для массового переименования файлов и папок ";
-    aboutText += L"по строке или regex с предпросмотром результата.";
+    aboutText += L"по строке или regex с умными подсказками и предпросмотром результата.";
 
-    CreateOrActivateInfoWindow(
-        InfoWindowKind::About,
-        m_hAboutWindow,
-        GetMenuItemText(ID_MENU_HELP_ABOUT, 0),
-        aboutText
-    );
+    CreateOrActivateInfoWindow(InfoWindowKind::About, m_hAboutWindow, L"О программе", aboutText);
 }
 
 void Application::CreateOrActivateInfoWindow(InfoWindowKind kind, HWND& targetHandle, const wchar_t* title, const std::wstring& bodyText) {
-    const wchar_t* effectiveTitle = title;
-    if (!effectiveTitle || effectiveTitle[0] == L'\0') {
-        const UINT menuItemId = (kind == InfoWindowKind::Hotkeys) ? ID_MENU_HELP_HOTKEYS : ID_MENU_HELP_ABOUT;
-        effectiveTitle = GetMenuItemText(menuItemId, 0);
-        if (!effectiveTitle) {
-            effectiveTitle = L"";
-        }
-    }
+    const wchar_t* effectiveTitle = (title && title[0] != L'\0') ? title : L"Справка";
 
     if (targetHandle && IsWindow(targetHandle)) {
         SetWindowTextW(targetHandle, effectiveTitle);
@@ -1537,19 +952,13 @@ void Application::CreateOrActivateInfoWindow(InfoWindowKind kind, HWND& targetHa
         return;
     }
 
-    const int windowWidth = (kind == InfoWindowKind::Hotkeys) ? 640 : 520;
-    const int windowHeight = (kind == InfoWindowKind::Hotkeys) ? 360 : 300;
+    const int windowWidth = (kind == InfoWindowKind::Hotkeys) ? 660 : 520;
+    const int windowHeight = (kind == InfoWindowKind::Hotkeys) ? 380 : 300;
 
     RECT parentRect = {};
     GetWindowRect(m_hWnd, &parentRect);
-    int x = parentRect.left + ((parentRect.right - parentRect.left) - windowWidth) / 2;
-    int y = parentRect.top + ((parentRect.bottom - parentRect.top) - windowHeight) / 2;
-    if (x < 0) {
-        x = 40;
-    }
-    if (y < 0) {
-        y = 40;
-    }
+    int x = (std::max)(40L, parentRect.left + ((parentRect.right - parentRect.left) - windowWidth) / 2);
+    int y = (std::max)(40L, parentRect.top + ((parentRect.bottom - parentRect.top) - windowHeight) / 2);
 
     auto* state = new InfoWindowState{
         this,
@@ -1566,15 +975,9 @@ void Application::CreateOrActivateInfoWindow(InfoWindowKind kind, HWND& targetHa
         WS_EX_DLGMODALFRAME,
         INFO_WINDOW_CLASS_NAME,
         effectiveTitle,
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        x,
-        y,
-        windowWidth,
-        windowHeight,
-        m_hWnd,
-        nullptr,
-        m_hInstance,
-        state
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        x, y, windowWidth, windowHeight,
+        m_hWnd, nullptr, m_hInstance, state
     );
 
     if (!targetHandle) {
@@ -1611,13 +1014,7 @@ int Application::ShowStyledMessageDialog(const wchar_t* title,
 
     int result = IDCANCEL;
     auto* state = new MessageWindowState{
-        this,
-        nullptr,
-        nullptr,
-        nullptr,
-        m_hFont,
-        nullptr,
-        bodyText,
+        this, nullptr, nullptr, nullptr, m_hFont, nullptr, bodyText,
         (primaryButtonText && primaryButtonText[0] != L'\0') ? primaryButtonText : L"Закрыть",
         (secondaryButtonText ? secondaryButtonText : L""),
         (secondaryButtonText && secondaryButtonText[0] != L'\0'),
@@ -1629,28 +1026,16 @@ int Application::ShowStyledMessageDialog(const wchar_t* title,
     const int windowHeight = state->hasSecondaryButton ? 320 : 290;
     RECT parentRect = {};
     GetWindowRect(m_hWnd, &parentRect);
-    int x = parentRect.left + ((parentRect.right - parentRect.left) - windowWidth) / 2;
-    int y = parentRect.top + ((parentRect.bottom - parentRect.top) - windowHeight) / 2;
-    if (x < 0) {
-        x = 50;
-    }
-    if (y < 0) {
-        y = 50;
-    }
+    int x = (std::max)(50L, parentRect.left + ((parentRect.right - parentRect.left) - windowWidth) / 2);
+    int y = (std::max)(50L, parentRect.top + ((parentRect.bottom - parentRect.top) - windowHeight) / 2);
 
     HWND dialogWindow = CreateWindowEx(
         WS_EX_DLGMODALFRAME,
         MESSAGE_WINDOW_CLASS_NAME,
         (title && title[0] != L'\0') ? title : L"",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        x,
-        y,
-        windowWidth,
-        windowHeight,
-        m_hWnd,
-        nullptr,
-        m_hInstance,
-        state
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        x, y, windowWidth, windowHeight,
+        m_hWnd, nullptr, m_hInstance, state
     );
 
     if (!dialogWindow) {
@@ -1667,14 +1052,11 @@ int Application::ShowStyledMessageDialog(const wchar_t* title,
     MSG msg = {};
     while (IsWindow(dialogWindow)) {
         const BOOL getMessageResult = GetMessage(&msg, nullptr, 0, 0);
-        if (getMessageResult == -1) {
-            break;
-        }
+        if (getMessageResult == -1) break;
         if (getMessageResult == 0) {
             PostQuitMessage(static_cast<int>(msg.wParam));
             break;
         }
-
         if (!IsDialogMessage(dialogWindow, &msg)) {
             TranslateMessage(&msg);
             DispatchMessage(&msg);
@@ -1692,12 +1074,9 @@ void Application::ShowStyledMessage(const std::wstring& title, const std::wstrin
 }
 
 void Application::CheckForUpdates() {
-    if (m_updateBusy) {
-        return;
-    }
-
+    if (m_updateBusy) return;
     SetUpdateBusy(true);
-    SetStatusText(L"Checking for updates...");
+    SetStatusText(L"Проверка обновлений...");
 
     const HWND targetWindow = m_hWnd;
     std::thread([targetWindow]() {
@@ -1708,8 +1087,9 @@ void Application::CheckForUpdates() {
         }
     }).detach();
 }
+
 void Application::StartUpdateInstallation(const std::wstring& releaseTag) {
-    SetStatusText(L"Downloading update...");
+    SetStatusText(L"Загрузка обновления...");
 
     const HWND targetWindow = m_hWnd;
     std::thread([targetWindow, releaseTag]() {
@@ -1767,8 +1147,7 @@ void Application::HandleUpdateCheckCompleted(const UpdateCheckResult& checkResul
 
     if (!checkResult.success) {
         SetUpdateBusy(false);
-        std::wstring message = L"Failed to check for updates.\r\n\r\n";
-        message += checkResult.errorMessage;
+        std::wstring message = L"Failed to check for updates.\r\n\r\n" + checkResult.errorMessage;
         ShowStyledMessageDialog(checkUpdatesTitle, message, L"Close");
         SetStatusText(L"Update check failed");
         return;
@@ -1781,27 +1160,17 @@ void Application::HandleUpdateCheckCompleted(const UpdateCheckResult& checkResul
         if (!latestVersion.empty()) {
             message += L"\r\n\r\nCurrent version: ";
             message += APP_VERSION;
-            message += L"\r\nLatest release: ";
-            message += latestVersion;
+            message += L"\r\nLatest release: " + latestVersion;
         }
         ShowStyledMessageDialog(checkUpdatesTitle, message, L"Close");
         SetStatusText(L"Already up to date");
         return;
     }
 
-    std::wstring message = L"A new version is available: ";
-    message += latestVersion.empty() ? checkResult.latestTag : latestVersion;
-    message += L"\r\nCurrent version: ";
-    message += APP_VERSION;
-    message += L"\r\n\r\nDownload and install the update now?";
+    std::wstring message = L"A new version is available: " + (latestVersion.empty() ? checkResult.latestTag : latestVersion) +
+        L"\r\nCurrent version: " + APP_VERSION + L"\r\n\r\nDownload and install the update now?";
 
-    const int userDecision = ShowStyledMessageDialog(
-        checkUpdatesTitle,
-        message,
-        L"Download",
-        L"Cancel"
-    );
-
+    const int userDecision = ShowStyledMessageDialog(checkUpdatesTitle, message, L"Download", L"Cancel");
     if (userDecision != IDYES) {
         SetUpdateBusy(false);
         SetStatusText(L"Update canceled");
@@ -1810,24 +1179,21 @@ void Application::HandleUpdateCheckCompleted(const UpdateCheckResult& checkResul
 
     StartUpdateInstallation(checkResult.latestTag);
 }
+
 void Application::HandleUpdateInstallationCompleted(bool success, const std::wstring& errorMessage) {
     const wchar_t* updateTitle = L"Update";
-
     if (!success) {
         SetUpdateBusy(false);
-        std::wstring message = L"Failed to start the update installer.\r\n\r\n";
-        message += errorMessage;
-        ShowStyledMessageDialog(updateTitle, message, L"Close");
+        ShowStyledMessageDialog(updateTitle, L"Failed to start the update installer.\r\n\r\n" + errorMessage, L"Close");
         SetStatusText(L"Update failed");
         return;
     }
-
     SetStatusText(L"Updater started. Closing the application...");
     DestroyWindow(m_hWnd);
 }
+
 void Application::SetUpdateBusy(bool busy) {
     m_updateBusy = busy;
-
     if (m_hAboutWindow && IsWindow(m_hAboutWindow)) {
         HWND checkUpdatesButton = GetDlgItem(m_hAboutWindow, ID_INFO_CHECK_UPDATES);
         if (checkUpdatesButton) {
@@ -1842,70 +1208,44 @@ LRESULT CALLBACK Application::InfoWindowProc(HWND hWnd, UINT message, WPARAM wPa
 
     switch (message) {
     case WM_NCCREATE:
-        {
-            CREATESTRUCT* create = reinterpret_cast<CREATESTRUCT*>(lParam);
-            auto* initialState = reinterpret_cast<InfoWindowState*>(create->lpCreateParams);
-            SetWindowLongPtr(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(initialState));
-            return TRUE;
-        }
+        SetWindowLongPtr(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCT*>(lParam)->lpCreateParams));
+        return TRUE;
 
     case WM_CREATE:
         if (state) {
-            state->editBrush = CreateSolidBrush(RGB(45, 45, 45));
+            state->editBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::CardBg));
             const InfoWindowKind infoKind = static_cast<InfoWindowKind>(state->kind);
 
-            state->textControl = CreateWindowEx(
-                0,
-                L"EDIT",
-                state->text.c_str(),
+            state->textControl = CreateWindowExW(
+                0, L"EDIT", state->text.c_str(),
                 WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_WANTRETURN | ES_READONLY,
                 12, 12, 100, 100,
-                hWnd,
-                reinterpret_cast<HMENU>(ID_INFO_TEXT),
-                GetModuleHandle(nullptr),
-                nullptr
+                hWnd, reinterpret_cast<HMENU>(ID_INFO_TEXT), GetModuleHandle(nullptr), nullptr
             );
-            SetWindowSubclass(
-                state->textControl,
-                TextEditSubclassProc,
-                TEXT_CONTEXT_SUBCLASS_ID,
-                reinterpret_cast<DWORD_PTR>(state->owner)
-            );
-
-            state->closeButton = CreateWindowEx(
-                0,
-                L"BUTTON",
-                L"Закрыть",
-                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | BS_OWNERDRAW | WS_TABSTOP,
-                12, 12, 120, 30,
-                hWnd,
-                reinterpret_cast<HMENU>(ID_INFO_CLOSE),
-                GetModuleHandle(nullptr),
-                nullptr
-            );
-
-            if (infoKind == InfoWindowKind::About) {
-                state->checkUpdatesButton = CreateWindowEx(
-                    0,
-                    L"BUTTON",
-                    L"Проверить обновления",
-                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                    12, 12, 210, 30,
-                    hWnd,
-                    reinterpret_cast<HMENU>(ID_INFO_CHECK_UPDATES),
-                    GetModuleHandle(nullptr),
-                    nullptr
-                );
-                if (state->checkUpdatesButton) {
-                    EnableWindow(state->checkUpdatesButton, !state->owner->m_updateBusy);
-                }
+            SetWindowSubclass(state->textControl, TextEditSubclassProc, TEXT_CONTEXT_SUBCLASS_ID, reinterpret_cast<DWORD_PTR>(state->owner));
+            if (state->font) {
+                SendMessageW(state->textControl, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), FALSE);
             }
 
-            if (state->font) {
-                SendMessage(state->textControl, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), MAKELPARAM(FALSE, 0));
-                SendMessage(state->closeButton, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), MAKELPARAM(FALSE, 0));
+            wcw::ButtonOptions closeOpts;
+            closeOpts.parent = hWnd;
+            closeOpts.id = ID_INFO_CLOSE;
+            closeOpts.style = WS_VISIBLE;
+            closeOpts.text = L"Закрыть";
+            closeOpts.isDefault = true;
+            closeOpts.appearance = AppTheme::AccentButtonOnCard();
+            state->closeButton = wcw::CreateButton(closeOpts);
+
+            if (infoKind == InfoWindowKind::About) {
+                wcw::ButtonOptions updOpts;
+                updOpts.parent = hWnd;
+                updOpts.id = ID_INFO_CHECK_UPDATES;
+                updOpts.style = WS_VISIBLE;
+                updOpts.text = L"Проверить обновления";
+                updOpts.appearance = AppTheme::SecondaryButtonOnCard();
+                state->checkUpdatesButton = wcw::CreateButton(updOpts);
                 if (state->checkUpdatesButton) {
-                    SendMessage(state->checkUpdatesButton, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), MAKELPARAM(FALSE, 0));
+                    EnableWindow(state->checkUpdatesButton, !state->owner->m_updateBusy);
                 }
             }
         }
@@ -1915,9 +1255,9 @@ LRESULT CALLBACK Application::InfoWindowProc(HWND hWnd, UINT message, WPARAM wPa
         if (state) {
             const int width = LOWORD(lParam);
             const int height = HIWORD(lParam);
-            const int margin = 20;
+            const int margin = 22;
             const int buttonWidth = 120;
-            const int buttonHeight = 30;
+            const int buttonHeight = 32;
             const int checkUpdatesWidth = 210;
 
             MoveWindow(state->textControl, margin, margin, width - (margin * 2), height - (margin * 3) - buttonHeight, TRUE);
@@ -1935,19 +1275,12 @@ LRESULT CALLBACK Application::InfoWindowProc(HWND hWnd, UINT message, WPARAM wPa
         {
             PAINTSTRUCT ps = {};
             HDC hdc = BeginPaint(hWnd, &ps);
-
             RECT clientRect = {};
             GetClientRect(hWnd, &clientRect);
             UiRenderer::DrawBackground(hdc, clientRect);
-
-            RECT cardRect = {8, 8, clientRect.right - 8, clientRect.bottom - 8};
+            RECT cardRect = { 10, 10, clientRect.right - 10, clientRect.bottom - 10 };
             UiRenderer::DrawCard(hdc, cardRect);
-
             EndPaint(hWnd, &ps);
-
-            if (state && state->textControl) {
-                UiRenderer::DrawEditBorder(hWnd, state->textControl);
-            }
         }
         return 0;
 
@@ -1955,28 +1288,21 @@ LRESULT CALLBACK Application::InfoWindowProc(HWND hWnd, UINT message, WPARAM wPa
     case WM_CTLCOLOREDIT:
         if (state && state->editBrush) {
             HDC hdcControl = reinterpret_cast<HDC>(wParam);
-            SetTextColor(hdcControl, RGB(255, 255, 255));
-            SetBkColor(hdcControl, RGB(45, 45, 45));
+            SetTextColor(hdcControl, AppTheme::ToColorRef(AppTheme::TextPrimary));
+            SetBkColor(hdcControl, AppTheme::ToColorRef(AppTheme::CardBg));
             return reinterpret_cast<INT_PTR>(state->editBrush);
         }
         break;
 
-    case WM_DRAWITEM:
-        {
-            DRAWITEMSTRUCT* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
-            if (dis && dis->CtlType == ODT_BUTTON &&
-                (dis->CtlID == ID_INFO_CLOSE || dis->CtlID == ID_INFO_CHECK_UPDATES)) {
-                wchar_t buttonText[128] = {};
-                GetWindowTextW(dis->hwndItem, buttonText, 128);
-                const bool isPressed = (dis->itemState & ODS_SELECTED) != 0;
-                const float hoverAlpha = (dis->itemState & ODS_HOTLIGHT) ? 1.0f : 0.0f;
-                UiRenderer::DrawCustomButton(dis->hDC, dis->hwndItem, buttonText, isPressed, hoverAlpha);
-                return TRUE;
-            }
-        }
-        break;
-
     case WM_COMMAND:
+        if (LOWORD(wParam) == ID_MENU_CONTEXT_COPY && g_activeContextEdit) {
+            CopyEditSelectionToClipboard(g_activeContextEdit);
+            return 0;
+        }
+        if (LOWORD(wParam) == ID_MENU_CONTEXT_SELECT_ALL && g_activeContextEdit) {
+            SendMessageW(g_activeContextEdit, EM_SETSEL, 0, -1);
+            return 0;
+        }
         if (LOWORD(wParam) == ID_INFO_CHECK_UPDATES && state && state->owner) {
             state->owner->CheckForUpdates();
             return 0;
@@ -2014,66 +1340,41 @@ LRESULT CALLBACK Application::MessageWindowProc(HWND hWnd, UINT message, WPARAM 
 
     switch (message) {
     case WM_NCCREATE:
-        {
-            CREATESTRUCT* create = reinterpret_cast<CREATESTRUCT*>(lParam);
-            auto* initialState = reinterpret_cast<MessageWindowState*>(create->lpCreateParams);
-            SetWindowLongPtr(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(initialState));
-            return TRUE;
-        }
+        SetWindowLongPtr(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCT*>(lParam)->lpCreateParams));
+        return TRUE;
 
     case WM_CREATE:
         if (state) {
-            state->editBrush = CreateSolidBrush(RGB(45, 45, 45));
-            state->textControl = CreateWindowEx(
-                0,
-                L"EDIT",
-                state->text.c_str(),
+            state->editBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::CardBg));
+            state->textControl = CreateWindowExW(
+                0, L"EDIT", state->text.c_str(),
                 WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_WANTRETURN | ES_READONLY,
                 12, 12, 100, 100,
-                hWnd,
-                reinterpret_cast<HMENU>(ID_MESSAGE_TEXT),
-                GetModuleHandle(nullptr),
-                nullptr
+                hWnd, reinterpret_cast<HMENU>(ID_MESSAGE_TEXT), GetModuleHandle(nullptr), nullptr
             );
-            SetWindowSubclass(
-                state->textControl,
-                TextEditSubclassProc,
-                TEXT_CONTEXT_SUBCLASS_ID,
-                reinterpret_cast<DWORD_PTR>(state->owner)
-            );
-
-            state->primaryButton = CreateWindowEx(
-                0,
-                L"BUTTON",
-                state->primaryButtonText.c_str(),
-                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | BS_OWNERDRAW | WS_TABSTOP,
-                12, 12, 140, 32,
-                hWnd,
-                reinterpret_cast<HMENU>(ID_MESSAGE_PRIMARY),
-                GetModuleHandle(nullptr),
-                nullptr
-            );
-
-            if (state->hasSecondaryButton) {
-                state->secondaryButton = CreateWindowEx(
-                    0,
-                    L"BUTTON",
-                    state->secondaryButtonText.c_str(),
-                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                    12, 12, 140, 32,
-                    hWnd,
-                    reinterpret_cast<HMENU>(ID_MESSAGE_SECONDARY),
-                    GetModuleHandle(nullptr),
-                    nullptr
-                );
+            SetWindowSubclass(state->textControl, TextEditSubclassProc, TEXT_CONTEXT_SUBCLASS_ID, reinterpret_cast<DWORD_PTR>(state->owner));
+            if (state->font) {
+                SendMessageW(state->textControl, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), FALSE);
             }
 
-            if (state->font) {
-                SendMessage(state->textControl, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), MAKELPARAM(FALSE, 0));
-                SendMessage(state->primaryButton, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), MAKELPARAM(FALSE, 0));
-                if (state->secondaryButton) {
-                    SendMessage(state->secondaryButton, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), MAKELPARAM(FALSE, 0));
-                }
+            wcw::ButtonOptions primOpts;
+            primOpts.parent = hWnd;
+            primOpts.id = ID_MESSAGE_PRIMARY;
+            primOpts.style = WS_VISIBLE;
+            primOpts.text = state->primaryButtonText;
+            primOpts.isDefault = true;
+            primOpts.appearance = AppTheme::AccentButtonOnCard();
+            state->primaryButton = wcw::CreateButton(primOpts);
+
+            if (state->hasSecondaryButton) {
+                wcw::ButtonOptions secOpts;
+                secOpts.parent = hWnd;
+                secOpts.id = ID_MESSAGE_SECONDARY;
+                secOpts.style = WS_VISIBLE;
+                secOpts.text = state->secondaryButtonText;
+                secOpts.isCancel = true;
+                secOpts.appearance = AppTheme::SecondaryButtonOnCard();
+                state->secondaryButton = wcw::CreateButton(secOpts);
             }
         }
         return 0;
@@ -2082,20 +1383,12 @@ LRESULT CALLBACK Application::MessageWindowProc(HWND hWnd, UINT message, WPARAM 
         if (state) {
             const int width = LOWORD(lParam);
             const int height = HIWORD(lParam);
-            const int margin = 20;
-            const int buttonWidth = 140;
+            const int margin = 22;
+            const int buttonWidth = 136;
             const int buttonHeight = 32;
             const int buttonGap = 10;
 
-            MoveWindow(
-                state->textControl,
-                margin,
-                margin,
-                width - (margin * 2),
-                height - (margin * 3) - buttonHeight,
-                TRUE
-            );
-
+            MoveWindow(state->textControl, margin, margin, width - (margin * 2), height - (margin * 3) - buttonHeight, TRUE);
             const int buttonY = height - margin - buttonHeight;
             if (state->hasSecondaryButton && state->secondaryButton) {
                 const int primaryX = width - margin - buttonWidth;
@@ -2115,19 +1408,12 @@ LRESULT CALLBACK Application::MessageWindowProc(HWND hWnd, UINT message, WPARAM 
         {
             PAINTSTRUCT ps = {};
             HDC hdc = BeginPaint(hWnd, &ps);
-
             RECT clientRect = {};
             GetClientRect(hWnd, &clientRect);
             UiRenderer::DrawBackground(hdc, clientRect);
-
-            RECT cardRect = {8, 8, clientRect.right - 8, clientRect.bottom - 8};
+            RECT cardRect = { 10, 10, clientRect.right - 10, clientRect.bottom - 10 };
             UiRenderer::DrawCard(hdc, cardRect);
-
             EndPaint(hWnd, &ps);
-
-            if (state && state->textControl) {
-                UiRenderer::DrawEditBorder(hWnd, state->textControl);
-            }
         }
         return 0;
 
@@ -2135,28 +1421,21 @@ LRESULT CALLBACK Application::MessageWindowProc(HWND hWnd, UINT message, WPARAM 
     case WM_CTLCOLOREDIT:
         if (state && state->editBrush) {
             HDC hdcControl = reinterpret_cast<HDC>(wParam);
-            SetTextColor(hdcControl, RGB(255, 255, 255));
-            SetBkColor(hdcControl, RGB(45, 45, 45));
+            SetTextColor(hdcControl, AppTheme::ToColorRef(AppTheme::TextPrimary));
+            SetBkColor(hdcControl, AppTheme::ToColorRef(AppTheme::CardBg));
             return reinterpret_cast<INT_PTR>(state->editBrush);
         }
         break;
 
-    case WM_DRAWITEM:
-        {
-            DRAWITEMSTRUCT* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
-            if (dis && dis->CtlType == ODT_BUTTON &&
-                (dis->CtlID == ID_MESSAGE_PRIMARY || dis->CtlID == ID_MESSAGE_SECONDARY)) {
-                wchar_t buttonText[128] = {};
-                GetWindowTextW(dis->hwndItem, buttonText, 128);
-                const bool isPressed = (dis->itemState & ODS_SELECTED) != 0;
-                const float hoverAlpha = (dis->itemState & ODS_HOTLIGHT) ? 1.0f : 0.0f;
-                UiRenderer::DrawCustomButton(dis->hDC, dis->hwndItem, buttonText, isPressed, hoverAlpha);
-                return TRUE;
-            }
-        }
-        break;
-
     case WM_COMMAND:
+        if (LOWORD(wParam) == ID_MENU_CONTEXT_COPY && g_activeContextEdit) {
+            CopyEditSelectionToClipboard(g_activeContextEdit);
+            return 0;
+        }
+        if (LOWORD(wParam) == ID_MENU_CONTEXT_SELECT_ALL && g_activeContextEdit) {
+            SendMessageW(g_activeContextEdit, EM_SETSEL, 0, -1);
+            return 0;
+        }
         if (state) {
             const UINT commandId = LOWORD(wParam);
             if (commandId == ID_MESSAGE_PRIMARY || commandId == IDOK) {
@@ -2201,13 +1480,27 @@ LRESULT CALLBACK Application::TextEditSubclassProc(HWND hWnd, UINT uMsg, WPARAM 
     UNREFERENCED_PARAMETER(uIdSubclass);
     auto* app = reinterpret_cast<Application*>(dwRefData);
 
-    if (uMsg == WM_MOUSEWHEEL && app && app->HandlePreviewMouseWheel(wParam, lParam)) {
-        return 0;
-    }
-
     if (uMsg == WM_CONTEXTMENU && app) {
         app->ShowTextContextMenu(hWnd, lParam);
         return 0;
+    }
+
+    if (uMsg == WM_SETFOCUS && app) {
+        const LRESULT res = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        const HWND box = app->ResolveTextBox(hWnd);
+        if (box == app->m_hPatternEdit || box == app->m_hReplacementEdit) {
+            app->ScheduleSuggestions();
+        }
+        return res;
+    }
+
+    if (uMsg == WM_KILLFOCUS && app) {
+        const LRESULT res = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        const HWND box = app->ResolveTextBox(hWnd);
+        if ((box == app->m_hPatternEdit || box == app->m_hReplacementEdit) && !app->m_applyingSuggestion) {
+            app->HideSuggestions();
+        }
+        return res;
     }
 
     return DefSubclassProc(hWnd, uMsg, wParam, lParam);
@@ -2218,49 +1511,53 @@ void Application::UpdatePreview() {
     const std::wstring pattern = GetEditText(m_hPatternEdit);
     const std::wstring replacement = GetEditText(m_hReplacementEdit);
     UpdateFolderWatcher(folderText);
+
     RenamerCore::CollectResult result = RenamerCore::CollectOperations(
-        folderText,
-        pattern,
-        replacement,
-        m_useRegex,
-        m_ignoreCase,
-        PREVIEW_LIMIT
+        folderText, pattern, replacement, m_useRegex, m_ignoreCase, PREVIEW_LIMIT
     );
 
-    if (result.operations.empty()) {
-        SetStatusText(result.status);
-        SetEditText(m_hCurrentPreview, L"");
-        SetEditText(m_hResultPreview, L"");
-        return;
-    }
+    wcw::SetValidationError(m_hPatternEdit, result.regexInvalid);
 
     const size_t visibleCount = result.operations.size();
-
-    std::vector<std::wstring> currentNames;
-    std::vector<std::wstring> newNames;
-    currentNames.reserve(visibleCount + 1);
-    newNames.reserve(visibleCount + 1);
-
-    for (size_t index = 0; index < visibleCount; ++index) {
-        const auto& operation = result.operations[index];
-        const std::wstring directorySuffix = operation.isDirectory ? L"\\" : L"";
-        currentNames.push_back(operation.oldName + directorySuffix);
-        newNames.push_back(operation.newName + directorySuffix);
-    }
+    const size_t hiddenCount = result.totalCount > visibleCount ? (result.totalCount - visibleCount) : 0;
 
     std::wstring status = result.status;
-    const size_t hiddenCount = result.totalCount > visibleCount ? (result.totalCount - visibleCount) : 0;
+    if (result.conflictCount > 0) {
+        status += L" · Конфликтов: " + std::to_wstring(result.conflictCount);
+    } else if (result.changedCount > 0) {
+        status += L" · Изменятся: " + std::to_wstring(result.changedCount);
+    }
     if (hiddenCount > 0) {
-        const std::wstring suffix = L"... и еще " + std::to_wstring(hiddenCount) + L" элементов";
-        currentNames.push_back(suffix);
-        newNames.push_back(suffix);
-        status += L". Показано: " + std::to_wstring(visibleCount)
-            + L" (лимит " + std::to_wstring(PREVIEW_LIMIT) + L").";
+        status += L" (показано " + std::to_wstring(visibleCount) + L" из " + std::to_wstring(result.totalCount) + L")";
     }
 
+    m_statusIsError = result.regexInvalid || result.conflictCount > 0;
     SetStatusText(status);
-    SetEditText(m_hCurrentPreview, JoinLines(currentNames));
-    SetEditText(m_hResultPreview, JoinLines(newNames));
+
+    if (result.conflictCount > 0) {
+        m_previewBadgeText = L"Конфликтов: " + std::to_wstring(result.conflictCount);
+        m_previewBadgeColor = AppTheme::ToColorRef(AppTheme::Danger);
+    } else if (result.changedCount > 0) {
+        m_previewBadgeText = L"Изменятся: " + std::to_wstring(result.changedCount);
+        m_previewBadgeColor = AppTheme::ToColorRef(AppTheme::Success);
+    } else if (result.totalCount > 0) {
+        m_previewBadgeText = L"Элементов: " + std::to_wstring(result.totalCount);
+        m_previewBadgeColor = AppTheme::ToColorRef(AppTheme::TextMuted);
+    } else {
+        m_previewBadgeText.clear();
+        m_previewBadgeColor = AppTheme::ToColorRef(AppTheme::TextMuted);
+    }
+
+    const std::wstring emptyMsg = result.operations.empty() ? result.status : L"";
+    m_previewTable.SetData(std::move(result.operations), emptyMsg, hiddenCount);
+
+    if (m_hWnd) {
+        RECT headerStrip = {};
+        GetClientRect(m_hWnd, &headerStrip);
+        headerStrip.top = 250;
+        headerStrip.bottom = 300;
+        InvalidateRect(m_hWnd, &headerStrip, FALSE);
+    }
 }
 
 void Application::RenameFiles() {
@@ -2269,11 +1566,7 @@ void Application::RenameFiles() {
     const std::wstring pattern = GetEditText(m_hPatternEdit);
     const std::wstring replacement = GetEditText(m_hReplacementEdit);
     RenamerCore::CollectResult collectResult = RenamerCore::CollectOperations(
-        folderText,
-        pattern,
-        replacement,
-        m_useRegex,
-        m_ignoreCase
+        folderText, pattern, replacement, m_useRegex, m_ignoreCase
     );
 
     if (collectResult.operations.empty()) {
@@ -2297,20 +1590,20 @@ void Application::RenameFiles() {
     ShowStyledMessage(L"Готово", successMessage);
     UpdatePreview();
 }
+
 void Application::SelectFolder() {
     const std::wstring selectedFolder = BrowseForFolder();
     if (!selectedFolder.empty()) {
         m_lastExplorerFolder = selectedFolder;
         SetEditText(m_hFolderEdit, selectedFolder);
+        UpdatePreview();
     }
 }
 
 std::wstring Application::BrowseForFolder() const {
     IFileOpenDialog* dialog = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
-    if (FAILED(hr) || !dialog) {
-        return L"";
-    }
+    if (FAILED(hr) || !dialog) return L"";
 
     DWORD options = 0;
     dialog->GetOptions(&options);
@@ -2352,17 +1645,14 @@ void Application::PrefillFolderFromExplorer() {
 
 void Application::SyncFolderFromExplorer() {
     const std::wstring folder = ExplorerPathProvider::GetActiveExplorerPath(true);
-    if (folder.empty()) {
-        return;
-    }
+    if (folder.empty()) return;
 
-    if (PathCompareKey(folder) == PathCompareKey(m_lastExplorerFolder)) {
-        return;
-    }
+    if (PathCompareKey(folder) == PathCompareKey(m_lastExplorerFolder)) return;
 
     m_lastExplorerFolder = folder;
     if (PathCompareKey(GetEditText(m_hFolderEdit)) != PathCompareKey(folder)) {
         SetEditText(m_hFolderEdit, folder);
+        UpdatePreview();
     }
 }
 
@@ -2380,9 +1670,7 @@ void Application::UpdateFolderWatcher(const std::wstring& folderText) {
         return;
     }
 
-    if (folderKey == m_watchedFolderKey && m_folderWatchThread.joinable()) {
-        return;
-    }
+    if (folderKey == m_watchedFolderKey && m_folderWatchThread.joinable()) return;
 
     StopFolderWatcher();
 
@@ -2395,9 +1683,7 @@ void Application::UpdateFolderWatcher(const std::wstring& folderText) {
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
         nullptr
     );
-    if (directoryHandle == INVALID_HANDLE_VALUE) {
-        return;
-    }
+    if (directoryHandle == INVALID_HANDLE_VALUE) return;
 
     HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!stopEvent) {
@@ -2419,23 +1705,14 @@ void Application::StopFolderWatcher() {
         KillTimer(m_hWnd, FOLDER_WATCH_DEBOUNCE_TIMER_ID);
     }
 
-    if (m_folderWatchStopEvent) {
-        SetEvent(m_folderWatchStopEvent);
-    }
-
-    if (m_folderWatchDirectoryHandle != INVALID_HANDLE_VALUE) {
-        CancelIoEx(m_folderWatchDirectoryHandle, nullptr);
-    }
-
-    if (m_folderWatchThread.joinable()) {
-        m_folderWatchThread.join();
-    }
+    if (m_folderWatchStopEvent) SetEvent(m_folderWatchStopEvent);
+    if (m_folderWatchDirectoryHandle != INVALID_HANDLE_VALUE) CancelIoEx(m_folderWatchDirectoryHandle, nullptr);
+    if (m_folderWatchThread.joinable()) m_folderWatchThread.join();
 
     if (m_folderWatchDirectoryHandle != INVALID_HANDLE_VALUE) {
         CloseHandle(m_folderWatchDirectoryHandle);
         m_folderWatchDirectoryHandle = INVALID_HANDLE_VALUE;
     }
-
     if (m_folderWatchStopEvent) {
         CloseHandle(m_folderWatchStopEvent);
         m_folderWatchStopEvent = nullptr;
@@ -2445,46 +1722,26 @@ void Application::StopFolderWatcher() {
 void Application::FolderWatcherThreadProc(HANDLE directoryHandle, HANDLE stopEvent) {
     std::array<std::uint8_t, 16 * 1024> buffer = {};
     HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ioEvent) {
-        return;
-    }
+    if (!ioEvent) return;
 
     const DWORD notifyFilter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
 
     for (;;) {
-        if (WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
-            break;
-        }
+        if (WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) break;
 
         OVERLAPPED overlapped = {};
         overlapped.hEvent = ioEvent;
         ResetEvent(ioEvent);
 
         BOOL readStarted = ReadDirectoryChangesW(
-            directoryHandle,
-            buffer.data(),
-            static_cast<DWORD>(buffer.size()),
-            FALSE,
-            notifyFilter,
-            nullptr,
-            &overlapped,
-            nullptr
+            directoryHandle, buffer.data(), static_cast<DWORD>(buffer.size()),
+            FALSE, notifyFilter, nullptr, &overlapped, nullptr
         );
 
-        if (!readStarted) {
-            const DWORD readError = GetLastError();
-            if (readError != ERROR_IO_PENDING) {
-                break;
-            }
-        }
+        if (!readStarted && GetLastError() != ERROR_IO_PENDING) break;
 
         HANDLE waitHandles[2] = { stopEvent, ioEvent };
         const DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
-        if (waitResult == WAIT_OBJECT_0) {
-            CancelIoEx(directoryHandle, &overlapped);
-            break;
-        }
-
         if (waitResult != (WAIT_OBJECT_0 + 1)) {
             CancelIoEx(directoryHandle, &overlapped);
             break;
@@ -2493,9 +1750,6 @@ void Application::FolderWatcherThreadProc(HANDLE directoryHandle, HANDLE stopEve
         DWORD bytesTransferred = 0;
         if (!GetOverlappedResult(directoryHandle, &overlapped, &bytesTransferred, FALSE)) {
             const DWORD resultError = GetLastError();
-            if (resultError == ERROR_OPERATION_ABORTED) {
-                break;
-            }
             if (resultError == ERROR_NOTIFY_ENUM_DIR) {
                 PostFolderWatcherRefresh();
                 continue;
@@ -2512,30 +1766,65 @@ void Application::FolderWatcherThreadProc(HANDLE directoryHandle, HANDLE stopEve
 }
 
 void Application::PostFolderWatcherRefresh() {
-    if (m_folderWatchRefreshPosted.exchange(true)) {
-        return;
-    }
-
+    if (m_folderWatchRefreshPosted.exchange(true)) return;
     HWND targetWindow = m_hWnd;
     if (!targetWindow || !IsWindow(targetWindow)) {
         m_folderWatchRefreshPosted.store(false);
         return;
     }
-
     if (!PostMessageW(targetWindow, WM_APP_FOLDER_CONTENT_CHANGED, 0, 0)) {
         m_folderWatchRefreshPosted.store(false);
     }
 }
 
+HWND Application::GetInnerEdit(HWND textBox) const {
+    if (!textBox) return nullptr;
+    if (textBox == m_hFolderEdit || textBox == m_hPatternEdit || textBox == m_hReplacementEdit) {
+        return GetWindow(textBox, GW_CHILD);
+    }
+    return textBox;
+}
+
+HWND Application::ResolveTextBox(HWND control) const {
+    if (!control) return nullptr;
+    if (control == m_hFolderEdit || control == m_hPatternEdit || control == m_hReplacementEdit) {
+        return control;
+    }
+    HWND parent = GetParent(control);
+    if (parent == m_hFolderEdit || parent == m_hPatternEdit || parent == m_hReplacementEdit) {
+        return parent;
+    }
+    return nullptr;
+}
+
+void Application::FocusTextBox(HWND textBox) {
+    if (textBox && IsWindow(textBox)) {
+        SetFocus(textBox);
+    }
+}
+
+void Application::SetUseRegex(bool enabled) {
+    m_useRegex = enabled;
+    if (m_hRegexCheckbox) {
+        wcw::SetChecked(m_hRegexCheckbox, enabled);
+    }
+}
+
+void Application::SetIgnoreCase(bool enabled) {
+    m_ignoreCase = enabled;
+    if (m_hIgnoreCaseCheckbox) {
+        wcw::SetChecked(m_hIgnoreCaseCheckbox, enabled);
+    }
+}
+
 std::wstring Application::GetEditText(HWND control) const {
-    if (!control) {
-        return L"";
+    if (!control) return L"";
+    if (control == m_hFolderEdit || control == m_hPatternEdit || control == m_hReplacementEdit) {
+        return wcw::GetTextBoxText(control);
     }
 
     const int len = GetWindowTextLengthW(control);
-    if (len <= 0) {
-        return L"";
-    }
+    if (len <= 0) return L"";
 
     std::wstring text(static_cast<size_t>(len) + 1, L'\0');
     GetWindowTextW(control, text.data(), len + 1);
@@ -2544,116 +1833,17 @@ std::wstring Application::GetEditText(HWND control) const {
 }
 
 void Application::SetEditText(HWND control, const std::wstring& text) {
-    if (control) {
-        SetWindowTextW(control, text.c_str());
+    if (!control) return;
+    if (control == m_hFolderEdit || control == m_hPatternEdit || control == m_hReplacementEdit) {
+        wcw::SetTextBoxText(control, text);
+        return;
     }
+    SetWindowTextW(control, text.c_str());
 }
 
 void Application::SetStatusText(const std::wstring& text) {
     if (m_hStatusLabel) {
         SetWindowTextW(m_hStatusLabel, text.c_str());
+        InvalidateRect(m_hStatusLabel, nullptr, TRUE);
     }
-}
-
-bool Application::HandlePreviewMouseWheel(WPARAM wParam, LPARAM lParam) {
-    POINT screenPoint = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-    const HWND hoveredWindow = WindowFromPoint(screenPoint);
-    if (hoveredWindow != m_hCurrentPreview && hoveredWindow != m_hResultPreview) {
-        return false;
-    }
-
-    static int wheelDeltaRemainder = 0;
-    wheelDeltaRemainder += GET_WHEEL_DELTA_WPARAM(wParam);
-
-    int notches = wheelDeltaRemainder / WHEEL_DELTA;
-    wheelDeltaRemainder %= WHEEL_DELTA;
-    if (notches == 0) {
-        return true;
-    }
-
-    UINT linesPerNotch = 3;
-    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &linesPerNotch, 0);
-    const int direction = (notches > 0) ? -1 : 1;
-    const int notchCount = (notches > 0) ? notches : -notches;
-
-    if (linesPerNotch == WHEEL_PAGESCROLL) {
-        const WPARAM scrollCommand = (direction < 0) ? SB_PAGEUP : SB_PAGEDOWN;
-        for (int index = 0; index < notchCount; ++index) {
-            SendMessageW(hoveredWindow, EM_SCROLL, scrollCommand, 0);
-        }
-        return true;
-    }
-
-    if (linesPerNotch > 0) {
-        const int totalLines = static_cast<int>(linesPerNotch) * notchCount * direction;
-        SendMessageW(hoveredWindow, EM_LINESCROLL, 0, totalLines);
-    }
-
-    return true;
-}
-
-void Application::UpdateHoverState(POINT clientPoint) {
-    HWND hovered = nullptr;
-
-    if (IsPointInControl(m_hBrowseButton, clientPoint)) {
-        hovered = m_hBrowseButton;
-    } else if (IsPointInControl(m_hRenameButton, clientPoint)) {
-        hovered = m_hRenameButton;
-    } else if (IsPointInControl(m_hHelpButton, clientPoint)) {
-        hovered = m_hHelpButton;
-    } else if (IsPointInControl(m_hPatternSuggestionsButton, clientPoint)) {
-        hovered = m_hPatternSuggestionsButton;
-    } else if (IsPointInControl(m_hReplacementSuggestionsButton, clientPoint)) {
-        hovered = m_hReplacementSuggestionsButton;
-    } else if (IsPointInControl(m_hRegexCheckbox, clientPoint)) {
-        hovered = m_hRegexCheckbox;
-    } else if (IsPointInControl(m_hIgnoreCaseCheckbox, clientPoint)) {
-        hovered = m_hIgnoreCaseCheckbox;
-    }
-
-    if (hovered == m_hoveredControl) {
-        return;
-    }
-
-    HWND previous = m_hoveredControl;
-    m_hoveredControl = hovered;
-
-    for (auto& pair : m_buttonHoverAlpha) {
-        pair.second = pair.first == m_hoveredControl ? 1.0f : 0.0f;
-    }
-
-    if (previous) {
-        InvalidateRect(previous, nullptr, TRUE);
-    }
-    if (m_hoveredControl) {
-        InvalidateRect(m_hoveredControl, nullptr, TRUE);
-    }
-}
-
-bool Application::IsPointInControl(HWND control, POINT clientPoint) const {
-    if (!control || !IsWindow(control)) {
-        return false;
-    }
-
-    RECT rect = {};
-    GetWindowRect(control, &rect);
-    ScreenToClient(m_hWnd, reinterpret_cast<LPPOINT>(&rect.left));
-    ScreenToClient(m_hWnd, reinterpret_cast<LPPOINT>(&rect.right));
-    return PtInRect(&rect, clientPoint) != FALSE;
-}
-
-std::wstring Application::JoinLines(const std::vector<std::wstring>& lines) {
-    if (lines.empty()) {
-        return L"";
-    }
-
-    std::wstring result;
-    for (size_t index = 0; index < lines.size(); ++index) {
-        result += lines[index];
-        if (index + 1 < lines.size()) {
-            result += L"\r\n";
-        }
-    }
-
-    return result;
 }
