@@ -19,6 +19,7 @@ set(SOURCES
     src/Application.cpp
     src/ApplicationSuggestions.cpp
     src/ExplorerPathProvider.cpp
+    src/PreviewTable.cpp
     src/RenamerService.cpp
     src/RenameSuggestions.cpp
     src/ToolTip.cpp
@@ -28,8 +29,10 @@ set(SOURCES
 )
 
 set(HEADERS
+    src/AppTheme.h
     src/Application.h
     src/ExplorerPathProvider.h
+    src/PreviewTable.h
     src/RenamerService.h
     src/RenameSuggestions.h
     src/ToolTip.h

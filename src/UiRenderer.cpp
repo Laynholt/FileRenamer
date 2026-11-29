@@ -1,4 +1,5 @@
 #include "UiRenderer.h"
+#include "AppTheme.h"
 
 #include <objidl.h>
 #include <gdiplus.h>
@@ -174,21 +175,22 @@ void UiRenderer::DrawCustomCheckbox(HDC hdc, HWND control, const std::wstring& t
 }
 
 void UiRenderer::DrawBackground(HDC hdc, const RECT& rect) {
-    HBRUSH bgBrush = CreateSolidBrush(RGB(26, 26, 26));
+    HBRUSH bgBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::WindowBg));
     FillRect(hdc, &rect, bgBrush);
     DeleteObject(bgBrush);
 }
 
-void UiRenderer::DrawCard(HDC hdc, const RECT& rect, const std::wstring& title) {
+void UiRenderer::DrawCard(HDC hdc, const RECT& rect, const std::wstring& title,
+                          const std::wstring& badgeText, COLORREF badgeColor) {
     Graphics graphics(hdc);
     graphics.SetSmoothingMode(SmoothingModeHighQuality);
     graphics.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
-    Color cardBg(255, 45, 45, 45);
-    Color borderColor(255, 64, 64, 64);
+    const Color cardBg = AppTheme::ToGdiPlus(AppTheme::CardBg);
+    const Color borderColor = AppTheme::ToGdiPlus(AppTheme::CardBorder);
 
     GraphicsPath path;
-    int radius = 8;
+    const int radius = 10;
     path.AddArc(rect.left, rect.top, radius * 2, radius * 2, 180, 90);
     path.AddArc(rect.right - radius * 2, rect.top, radius * 2, radius * 2, 270, 90);
     path.AddArc(rect.right - radius * 2, rect.bottom - radius * 2, radius * 2, radius * 2, 0, 90);
@@ -196,14 +198,14 @@ void UiRenderer::DrawCard(HDC hdc, const RECT& rect, const std::wstring& title) 
     path.CloseFigure();
 
     GraphicsPath shadowPath;
-    int shadowOffset = 2;
+    const int shadowOffset = 2;
     shadowPath.AddArc(rect.left + shadowOffset, rect.top + shadowOffset, radius * 2, radius * 2, 180, 90);
     shadowPath.AddArc(rect.right - radius * 2 + shadowOffset, rect.top + shadowOffset, radius * 2, radius * 2, 270, 90);
     shadowPath.AddArc(rect.right - radius * 2 + shadowOffset, rect.bottom - radius * 2 + shadowOffset, radius * 2, radius * 2, 0, 90);
     shadowPath.AddArc(rect.left + shadowOffset, rect.bottom - radius * 2 + shadowOffset, radius * 2, radius * 2, 90, 90);
     shadowPath.CloseFigure();
 
-    SolidBrush shadowBrush(Color(76, 0, 0, 0));
+    SolidBrush shadowBrush(Color(64, 0, 0, 0));
     graphics.FillPath(&shadowBrush, &shadowPath);
 
     SolidBrush cardBrush(cardBg);
@@ -212,22 +214,40 @@ void UiRenderer::DrawCard(HDC hdc, const RECT& rect, const std::wstring& title) 
     Pen borderPen(borderColor, 1.0f);
     graphics.DrawPath(&borderPen, &path);
 
-    if (!title.empty()) {
+    if (!title.empty() || !badgeText.empty()) {
         FontFamily fontFamily(L"Segoe UI");
-        Font font(&fontFamily, 12, FontStyleBold, UnitPoint);
-        SolidBrush textBrush(Color(255, 255, 255, 255));
+        if (!title.empty()) {
+            Font font(&fontFamily, 11.5f, FontStyleBold, UnitPoint);
+            SolidBrush textBrush(AppTheme::ToGdiPlus(AppTheme::TextPrimary));
 
-        RectF titleRect(
-            static_cast<REAL>(rect.left) + 16,
-            static_cast<REAL>(rect.top) + 6,
-            static_cast<REAL>(rect.right - rect.left - 32),
-            24
-        );
-        StringFormat stringFormat;
-        stringFormat.SetAlignment(StringAlignmentNear);
-        stringFormat.SetLineAlignment(StringAlignmentCenter);
+            RectF titleRect(
+                static_cast<REAL>(rect.left) + 16.0f,
+                static_cast<REAL>(rect.top) + 8.0f,
+                static_cast<REAL>(rect.right - rect.left - 32),
+                24.0f
+            );
+            StringFormat stringFormat;
+            stringFormat.SetAlignment(StringAlignmentNear);
+            stringFormat.SetLineAlignment(StringAlignmentCenter);
 
-        graphics.DrawString(title.c_str(), -1, &font, titleRect, &stringFormat, &textBrush);
+            graphics.DrawString(title.c_str(), -1, &font, titleRect, &stringFormat, &textBrush);
+        }
+
+        if (!badgeText.empty()) {
+            Font badgeFont(&fontFamily, 9.5f, FontStyleBold, UnitPoint);
+            SolidBrush badgeBrush(Color(255, GetRValue(badgeColor), GetGValue(badgeColor), GetBValue(badgeColor)));
+
+            RectF badgeRect(
+                static_cast<REAL>(rect.left) + 16.0f,
+                static_cast<REAL>(rect.top) + 8.0f,
+                static_cast<REAL>(rect.right - rect.left - 32),
+                24.0f
+            );
+            StringFormat rightFormat;
+            rightFormat.SetAlignment(StringAlignmentFar);
+            rightFormat.SetLineAlignment(StringAlignmentCenter);
+            graphics.DrawString(badgeText.c_str(), -1, &badgeFont, badgeRect, &rightFormat, &badgeBrush);
+        }
     }
 }
 
