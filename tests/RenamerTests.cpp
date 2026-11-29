@@ -178,6 +178,53 @@ void RegexCounterBoundaryTests() {
     }
 }
 
+void CyrillicRegexTests() {
+    Fixture f;
+    f.File(L"КЛОНЫ [14].mp4");
+    f.File(L"Клоны [15].mp4");
+    f.File(L"ЁЖИК 1.mp4");
+    f.File(L"ёжик 2.mp4");
+
+    auto res = CollectOperations(f.path.wstring(), L"^(клоны)\\s*\\[([0-9]+)\\](\\..+)$", L"$1 $2$3", true, true);
+    Require(!res.regexInvalid, "valid cyrillic regex must not be flagged invalid");
+    Require(res.operations.size() == 2, "ignoreCase regex matches both КЛОНЫ and Клоны");
+    Require(res.operations[0].newName == L"КЛОНЫ 14.mp4", "capture preserves original uppercase Cyrillic");
+    Require(res.operations[1].newName == L"Клоны 15.mp4", "capture preserves original mixed-case Cyrillic");
+
+    auto yo = CollectOperations(f.path.wstring(), L"^ёжик ([0-9]+)(\\..+)$", L"Еж $1$2", true, true);
+    Require(yo.operations.size() == 2, "ignoreCase regex matches both ЁЖИК and ёжик");
+
+    auto esc = CollectOperations(f.path.wstring(), L"^(\\D+)([0-9]+)(\\D*\\.mp4)$", L"[$2].mp4", true, true);
+    Require(esc.operations.size() == 4, "\\D escape stays non-digit under ignoreCase");
+    Require(esc.operations[0].newName == L"[1].mp4" && esc.operations[2].newName == L"[14].mp4",
+            "\\D+ stops before digits under ignoreCase");
+
+    auto bad = CollectOperations(f.path.wstring(), L"([unclosed", L"x", true, true);
+    Require(bad.regexInvalid && bad.operations.empty(), "invalid regex sets regexInvalid flag");
+}
+
+void PreviewConflictTests() {
+    Fixture f;
+    f.File(L"a1.mp4");
+    f.File(L"a2.mp4");
+    f.File(L"taken.mp4");
+    f.File(L"other.mp4");
+
+    auto dup = CollectOperations(f.path.wstring(), L"^a([0-9]+)\\.mp4$", L"same.mp4", true, false);
+    Require(dup.changedCount == 2 && dup.conflictCount == 2, "duplicate targets counted");
+    Require(dup.operations[0].status == OperationStatus::DuplicateTarget &&
+            dup.operations[1].status == OperationStatus::DuplicateTarget, "duplicate status set");
+
+    auto exist = CollectOperations(f.path.wstring(), L"^other\\.mp4$", L"TAKEN.mp4", true, false);
+    Require(exist.conflictCount == 1 && exist.operations[0].status == OperationStatus::ExistingConflict,
+            "existing file collision flagged case-insensitively");
+
+    auto limited = CollectOperations(f.path.wstring(), L"^a([0-9]+)\\.mp4$", L"same.mp4", true, false, 1);
+    Require(limited.operations.size() == 1 && limited.conflictCount == 2 &&
+            limited.operations[0].status == OperationStatus::DuplicateTarget,
+            "preview limit does not hide duplicate conflict");
+}
+
 int main() {
     try {
         CounterTests();
@@ -186,6 +233,8 @@ int main() {
         CounterEdgeTests();
         CleanupSuggestionTests();
         RegexCounterBoundaryTests();
+        CyrillicRegexTests();
+        PreviewConflictTests();
         std::cout << "All renamer tests passed\n";
         return 0;
     } catch (const std::exception& error) {
