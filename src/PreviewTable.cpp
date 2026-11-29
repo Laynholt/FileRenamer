@@ -10,16 +10,21 @@
 #include <wcw/Geometry.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 constexpr wchar_t CONTAINER_CLASS[] = L"FileRenamerPreviewTable";
 constexpr wchar_t CONTENT_CLASS[] = L"FileRenamerPreviewContent";
 constexpr int SCROLL_VIEW_ID = 2401;
+constexpr UINT_PTR SCROLL_HOST_SUBCLASS_ID = 1;
 constexpr int CMD_COPY_OLD = 2411;
 constexpr int CMD_COPY_NEW = 2412;
 constexpr int CMD_COPY_BOTH = 2413;
 constexpr float ROW_HEIGHT_DIP = 30.0f;
 constexpr float HEADER_HEIGHT_DIP = 28.0f;
+constexpr int ARROW_COL_WIDTH = 34;
+constexpr int CELL_PAD_X = 12;
+constexpr int CONFLICT_TAG_WIDTH = 104;
 
 void DrawFolderGlyph(Gdiplus::Graphics& g, float x, float y, float size) {
     Gdiplus::Pen pen(AppTheme::ToGdiPlus(AppTheme::FolderGold), 1.3f);
@@ -98,6 +103,8 @@ bool PreviewTable::Create(HWND parent, int id, HINSTANCE hInstance, HFONT uiFont
     }
 
     HWND contentHost = wcw::GetScrollContentWindow(m_scrollView);
+    SetWindowSubclass(contentHost, ScrollHostSubclassProc, SCROLL_HOST_SUBCLASS_ID, reinterpret_cast<DWORD_PTR>(this));
+
     m_contentWindow = CreateWindowExW(
         0,
         CONTENT_CLASS,
@@ -126,7 +133,7 @@ bool PreviewTable::Create(HWND parent, int id, HINSTANCE hInstance, HFONT uiFont
         nullptr
     );
     if (m_tooltip) {
-        SendMessageW(m_tooltip, TTM_SETMAXTIPWIDTH, 0, 560);
+        SendMessageW(m_tooltip, TTM_SETMAXTIPWIDTH, 0, 620);
         SendMessageW(m_tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
         TOOLINFOW ti = {};
         ti.cbSize = sizeof(ti);
@@ -141,6 +148,11 @@ bool PreviewTable::Create(HWND parent, int id, HINSTANCE hInstance, HFONT uiFont
 }
 
 void PreviewTable::Destroy() {
+    if (m_scrollView && IsWindow(m_scrollView)) {
+        if (HWND contentHost = wcw::GetScrollContentWindow(m_scrollView)) {
+            RemoveWindowSubclass(contentHost, ScrollHostSubclassProc, SCROLL_HOST_SUBCLASS_ID);
+        }
+    }
     if (m_tooltip && IsWindow(m_tooltip)) {
         DestroyWindow(m_tooltip);
     }
@@ -170,10 +182,12 @@ void PreviewTable::SetData(std::vector<RenamerCore::RenameOperation> operations,
     if (m_selectedRow >= static_cast<int>(m_operations.size())) {
         m_selectedRow = -1;
     }
+    MeasureColumns();
     UpdateScrollExtent();
     if (m_scrollView) {
         wcw::SetScrollOffset(m_scrollView, { 0.0f, 0.0f });
     }
+    m_lastHeaderScrollX = 0;
     if (m_contentWindow) {
         InvalidateRect(m_contentWindow, nullptr, FALSE);
     }
@@ -197,6 +211,87 @@ int PreviewTable::HeaderHeightPx() const {
     return (std::max)(24, wcw::DipToPx(HEADER_HEIGHT_DIP, dpi));
 }
 
+int PreviewTable::HorizontalScrollPx() const {
+    if (!m_scrollView) return 0;
+    const auto offset = wcw::GetScrollOffset(m_scrollView);
+    if (!offset) return 0;
+    const unsigned dpi = GetDpiForWindow(m_scrollView);
+    return static_cast<int>(std::lround(wcw::DipToPx(offset->x, dpi)));
+}
+
+void PreviewTable::MeasureColumns() {
+    m_measuredLeftWidthPx = 0;
+    m_measuredRightWidthPx = 0;
+    if (m_operations.empty() || !m_contentWindow) return;
+
+    HDC hdc = GetDC(m_contentWindow);
+    if (!hdc) return;
+    HFONT mono = m_monoFont ? m_monoFont : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    HGDIOBJ oldFont = SelectObject(hdc, mono);
+
+    for (const auto& op : m_operations) {
+        const std::wstring suffix = op.isDirectory ? L"\\" : L"";
+        const std::wstring oldDisplay = op.oldName + suffix;
+        const std::wstring newDisplay = op.newName + suffix;
+
+        SIZE oldSz = {};
+        GetTextExtentPoint32W(hdc, oldDisplay.c_str(), static_cast<int>(oldDisplay.size()), &oldSz);
+        const int leftNeed = CELL_PAD_X + (op.isDirectory ? 20 : 0) + oldSz.cx + 12;
+        if (leftNeed > m_measuredLeftWidthPx) m_measuredLeftWidthPx = leftNeed;
+
+        SIZE newSz = {};
+        GetTextExtentPoint32W(hdc, newDisplay.c_str(), static_cast<int>(newDisplay.size()), &newSz);
+        const bool isConflict = op.status == RenamerCore::OperationStatus::DuplicateTarget ||
+                                op.status == RenamerCore::OperationStatus::ExistingConflict;
+        const int rightNeed = newSz.cx + (isConflict ? CONFLICT_TAG_WIDTH : 0) + CELL_PAD_X + 12;
+        if (rightNeed > m_measuredRightWidthPx) m_measuredRightWidthPx = rightNeed;
+    }
+
+    SelectObject(hdc, oldFont);
+    ReleaseDC(m_contentWindow, hdc);
+}
+
+void PreviewTable::ComputeLayoutColumns(int viewportWidth, int& leftColW, int& rightColW, int& totalW) const {
+    const int avail = (std::max)(200, viewportWidth);
+    const int half = (std::max)(120, (avail - ARROW_COL_WIDTH) / 2);
+
+    if (m_operations.empty()) {
+        leftColW = half;
+        rightColW = avail - ARROW_COL_WIDTH - leftColW;
+        totalW = avail;
+        return;
+    }
+
+    const int leftReq = m_measuredLeftWidthPx;
+    const int rightReq = m_measuredRightWidthPx;
+
+    if (leftReq <= half && rightReq <= half) {
+        leftColW = half;
+        rightColW = avail - ARROW_COL_WIDTH - leftColW;
+        totalW = avail;
+        return;
+    }
+
+    if (leftReq + ARROW_COL_WIDTH + rightReq <= avail) {
+        // Both fit inside viewport without horizontal scrolling: borrow spare space cleanly.
+        const int minRight = (std::max)(160, rightReq);
+        const int minLeft = (std::max)(160, leftReq);
+        if (leftReq > half) {
+            leftColW = (std::min)(leftReq, avail - ARROW_COL_WIDTH - minRight);
+            rightColW = avail - ARROW_COL_WIDTH - leftColW;
+        } else {
+            rightColW = (std::min)(rightReq, avail - ARROW_COL_WIDTH - minLeft);
+            leftColW = avail - ARROW_COL_WIDTH - rightColW;
+        }
+        totalW = avail;
+        return;
+    }
+
+    leftColW = (std::max)(half, leftReq);
+    rightColW = (std::max)(half, rightReq);
+    totalW = leftColW + ARROW_COL_WIDTH + rightColW;
+}
+
 void PreviewTable::LayoutChildren() {
     if (!m_hwnd || !m_scrollView) return;
     RECT rc = {};
@@ -213,14 +308,25 @@ void PreviewTable::UpdateScrollExtent() {
     const unsigned dpi = GetDpiForWindow(m_scrollView);
     const int rows = GetRowCount();
     const int contentHeight = rows * RowHeightPx();
-    wcw::SetScrollContentExtent(m_scrollView, { 0.0f, wcw::PxToDip(contentHeight, dpi) });
+
+    RECT scrollRc = {};
+    GetClientRect(m_scrollView, &scrollRc);
+    const int barPx = wcw::DipToPx(12.0f, dpi);
+    const bool needsVScroll = contentHeight > scrollRc.bottom;
+    const int viewportW = (std::max)(1, static_cast<int>(scrollRc.right) - (needsVScroll ? barPx : 0));
+
+    int totalW = viewportW;
+    ComputeLayoutColumns(viewportW, m_layoutLeftColW, m_layoutRightColW, totalW);
+
+    const float extentWDip = (totalW > viewportW) ? wcw::PxToDip(totalW, dpi) : 0.0f;
+    wcw::SetScrollContentExtent(m_scrollView, { extentWDip, wcw::PxToDip(contentHeight, dpi) });
 
     HWND contentHost = wcw::GetScrollContentWindow(m_scrollView);
     RECT hostRc = {};
     GetClientRect(contentHost, &hostRc);
-    const int w = (std::max)(1, static_cast<int>(hostRc.right - hostRc.left));
-    const int h = (std::max)(static_cast<int>(hostRc.bottom - hostRc.top), contentHeight);
-    MoveWindow(m_contentWindow, 0, 0, w, (std::max)(1, h), TRUE);
+    const int finalW = (std::max)(static_cast<int>(hostRc.right - hostRc.left), totalW);
+    const int finalH = (std::max)(static_cast<int>(hostRc.bottom - hostRc.top), contentHeight);
+    MoveWindow(m_contentWindow, 0, 0, (std::max)(1, finalW), (std::max)(1, finalH), TRUE);
 }
 
 std::wstring PreviewTable::BuildSummaryText() const {
@@ -238,6 +344,26 @@ std::wstring PreviewTable::BuildSummaryText() const {
         out += L"\r\n... и еще " + std::to_wstring(m_hiddenCount) + L" элементов";
     }
     return out;
+}
+
+LRESULT CALLBACK PreviewTable::ScrollHostSubclassProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                                      UINT_PTR, DWORD_PTR dwRefData) {
+    const LRESULT res = DefSubclassProc(hwnd, message, wParam, lParam);
+    if (message == WM_WINDOWPOSCHANGED) {
+        auto* self = reinterpret_cast<PreviewTable*>(dwRefData);
+        if (self && self->m_hwnd) {
+            const int scrollX = self->HorizontalScrollPx();
+            if (scrollX != self->m_lastHeaderScrollX) {
+                self->m_lastHeaderScrollX = scrollX;
+                RECT headerRc = { 0, 0, 0, self->HeaderHeightPx() + 2 };
+                RECT rc = {};
+                GetClientRect(self->m_hwnd, &rc);
+                headerRc.right = rc.right;
+                InvalidateRect(self->m_hwnd, &headerRc, FALSE);
+            }
+        }
+    }
+    return res;
 }
 
 LRESULT CALLBACK PreviewTable::ContainerProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -300,7 +426,6 @@ void PreviewTable::PaintContainer(HDC hdc) {
     HBITMAP bmp = CreateCompatibleBitmap(hdc, width, height);
     HGDIOBJ oldBmp = SelectObject(memDC, bmp);
 
-    // Fill outer background and header band.
     HBRUSH bodyBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::RowEven));
     FillRect(memDC, &rc, bodyBrush);
     DeleteObject(bodyBrush);
@@ -310,7 +435,6 @@ void PreviewTable::PaintContainer(HDC hdc) {
     FillRect(memDC, &headerRc, headerBrush);
     DeleteObject(headerBrush);
 
-    // Outer border & header separator.
     HPEN borderPen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::InputBorder));
     HGDIOBJ oldPen = SelectObject(memDC, borderPen);
     HGDIOBJ oldBrush = SelectObject(memDC, GetStockObject(NULL_BRUSH));
@@ -321,19 +445,25 @@ void PreviewTable::PaintContainer(HDC hdc) {
     SelectObject(memDC, oldPen);
     DeleteObject(borderPen);
 
-    // Header column labels.
-    const int arrowHalf = 17;
-    const int midX = width / 2;
+    // Header labels track horizontal scroll so column headings stay aligned with rows.
+    const int scrollX = HorizontalScrollPx();
+    const int rightColStart = m_layoutLeftColW + ARROW_COL_WIDTH;
+
+    HRGN clipRgn = CreateRectRgn(2, 1, width - 2, headerH);
+    SelectClipRgn(memDC, clipRgn);
+
     HGDIOBJ oldFont = SelectObject(memDC, m_uiFont ? m_uiFont : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT)));
     SetBkMode(memDC, TRANSPARENT);
     SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextMuted));
 
-    RECT leftLabelRc = { 12, 1, midX - arrowHalf, headerH };
-    RECT rightLabelRc = { midX + arrowHalf, 1, width - 12, headerH };
+    RECT leftLabelRc = { 1 + CELL_PAD_X - scrollX, 1, 1 + m_layoutLeftColW - scrollX, headerH };
+    RECT rightLabelRc = { 1 + rightColStart - scrollX, 1, 1 + rightColStart + m_layoutRightColW - scrollX, headerH };
     DrawTextW(memDC, L"Было", -1, &leftLabelRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
     DrawTextW(memDC, L"После замены", -1, &rightLabelRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
 
     SelectObject(memDC, oldFont);
+    SelectClipRgn(memDC, nullptr);
+    DeleteObject(clipRgn);
 
     BitBlt(hdc, 0, 0, width, height, memDC, 0, 0, SRCCOPY);
     SelectObject(memDC, oldBmp);
@@ -424,8 +554,14 @@ LRESULT PreviewTable::HandleContentMessage(UINT message, WPARAM wParam, LPARAM l
             CopySelected(CopyMode::NewName);
             return 0;
         }
+        if (m_scrollView && (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_DOWN ||
+                             wParam == VK_PRIOR || wParam == VK_NEXT || wParam == VK_HOME || wParam == VK_END)) {
+            SendMessageW(m_scrollView, message, wParam, lParam);
+            return 0;
+        }
         break;
     case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
         if (m_scrollView) {
             SendMessageW(m_scrollView, message, wParam, lParam);
             return 0;
@@ -446,15 +582,19 @@ void PreviewTable::PaintContent(HDC hdc, const RECT& dirtyRect) {
     HDC memDC = CreateCompatibleDC(hdc);
     HBITMAP bmp = CreateCompatibleBitmap(hdc, dirtyW, dirtyH);
     HGDIOBJ oldBmp = SelectObject(memDC, bmp);
-    SetViewportOrgEx(memDC, -dirtyRect.left, -dirtyRect.top, nullptr);
 
+    RECT localDirty = { 0, 0, dirtyW, dirtyH };
     HBRUSH baseBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::RowEven));
-    FillRect(memDC, &dirtyRect, baseBrush);
+    FillRect(memDC, &localDirty, baseBrush);
     DeleteObject(baseBrush);
+
+    const int ox = -dirtyRect.left;
+    const int oy = -dirtyRect.top;
 
     if (m_operations.empty()) {
         RECT viewportRc = {};
         GetClientRect(GetParent(m_contentWindow), &viewportRc);
+        OffsetRect(&viewportRc, ox, oy);
         HGDIOBJ oldFont = SelectObject(memDC, m_uiFont ? m_uiFont : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT)));
         SetBkMode(memDC, TRANSPARENT);
         SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextMuted));
@@ -462,7 +602,6 @@ void PreviewTable::PaintContent(HDC hdc, const RECT& dirtyRect) {
         DrawTextW(memDC, msg.c_str(), -1, &viewportRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(memDC, oldFont);
 
-        SetViewportOrgEx(memDC, 0, 0, nullptr);
         BitBlt(hdc, dirtyRect.left, dirtyRect.top, dirtyW, dirtyH, memDC, 0, 0, SRCCOPY);
         SelectObject(memDC, oldBmp);
         DeleteObject(bmp);
@@ -475,33 +614,26 @@ void PreviewTable::PaintContent(HDC hdc, const RECT& dirtyRect) {
     const int firstRow = (std::max)(0, static_cast<int>(dirtyRect.top) / rowH);
     const int lastRow = (std::min)(totalRows - 1, static_cast<int>(dirtyRect.bottom) / rowH);
 
-    const int midX = width / 2;
-    const int arrowHalf = 17;
-    const int padX = 12;
+    const int leftColEnd = m_layoutLeftColW;
+    const int rightColStart = leftColEnd + ARROW_COL_WIDTH;
 
     HPEN hairlinePen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::RowHairline));
     HFONT mono = m_monoFont ? m_monoFont : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     HFONT ui = m_uiFont ? m_uiFont : mono;
-    SetBkMode(memDC, TRANSPARENT);
 
-    {
-        Gdiplus::Graphics g(memDC);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.TranslateTransform(static_cast<Gdiplus::REAL>(-dirtyRect.left),
-                             static_cast<Gdiplus::REAL>(-dirtyRect.top));
-
-        for (int row = firstRow; row <= lastRow; ++row) {
-        const int y = row * rowH;
-        RECT rowRc = { 0, y, width, y + rowH };
+    for (int row = firstRow; row <= lastRow; ++row) {
+        const int y = oy + row * rowH;
+        RECT rowRc = { ox, y, ox + width, y + rowH };
 
         if (row >= static_cast<int>(m_operations.size())) {
             HBRUSH footerBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::TableHeaderBg));
             FillRect(memDC, &rowRc, footerBrush);
             DeleteObject(footerBrush);
+            SetBkMode(memDC, TRANSPARENT);
             SelectObject(memDC, ui);
             SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextMuted));
             const std::wstring moreText = L"… и ещё " + std::to_wstring(m_hiddenCount) + L" элементов (лимит предпросмотра)";
-            RECT textRc = { padX, y, width - padX, y + rowH };
+            RECT textRc = { ox + CELL_PAD_X, y, ox + width - CELL_PAD_X, y + rowH };
             DrawTextW(memDC, moreText.c_str(), -1, &textRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
             continue;
         }
@@ -521,65 +653,69 @@ void PreviewTable::PaintContent(HDC hdc, const RECT& dirtyRect) {
         DeleteObject(rowBrush);
 
         if (row == m_selectedRow || isConflict) {
-            RECT barRc = { 0, y, 3, y + rowH };
+            RECT barRc = { ox, y, ox + 3, y + rowH };
             HBRUSH barBrush = CreateSolidBrush(AppTheme::ToColorRef(isConflict ? AppTheme::Danger : AppTheme::Accent));
             FillRect(memDC, &barRc, barBrush);
             DeleteObject(barBrush);
         }
 
         HGDIOBJ oldPen = SelectObject(memDC, hairlinePen);
-        MoveToEx(memDC, 0, y + rowH - 1, nullptr);
-        LineTo(memDC, width, y + rowH - 1);
+        MoveToEx(memDC, ox, y + rowH - 1, nullptr);
+        LineTo(memDC, ox + width, y + rowH - 1);
         SelectObject(memDC, oldPen);
 
         const std::wstring dirSuffix = op.isDirectory ? L"\\" : L"";
-        int leftTextX = padX;
+        int leftTextX = ox + CELL_PAD_X;
         if (op.isDirectory) {
             const float iconSize = 13.0f;
-            DrawFolderGlyph(g, static_cast<float>(padX), static_cast<float>(y) + (rowH - iconSize * 0.78f) * 0.5f, iconSize);
+            {
+                Gdiplus::Graphics g(memDC);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                DrawFolderGlyph(g, static_cast<float>(leftTextX),
+                                static_cast<float>(y) + (rowH - iconSize * 0.78f) * 0.5f, iconSize);
+            }
             leftTextX += 20;
         }
 
+        SetBkMode(memDC, TRANSPARENT);
         SelectObject(memDC, mono);
 
-        // Left column: original name
+        // Left column: full original name (scrollable horizontally if long).
         SetTextColor(memDC, AppTheme::ToColorRef(isChanged || isConflict ? AppTheme::TextPrimary : AppTheme::TextMuted));
-        RECT leftRc = { leftTextX, y, midX - arrowHalf, y + rowH };
+        RECT leftRc = { leftTextX, y, ox + leftColEnd - 4, y + rowH };
         const std::wstring oldDisplay = op.oldName + dirSuffix;
-        DrawTextW(memDC, oldDisplay.c_str(), -1, &leftRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DrawTextW(memDC, oldDisplay.c_str(), -1, &leftRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
 
         // Center arrow
         SelectObject(memDC, ui);
         const wcw::Color arrowColor = isConflict ? AppTheme::Danger
                                     : (isChanged ? AppTheme::Accent : AppTheme::TextMuted);
         SetTextColor(memDC, AppTheme::ToColorRef(arrowColor));
-        RECT arrowRc = { midX - arrowHalf, y, midX + arrowHalf, y + rowH };
+        RECT arrowRc = { ox + leftColEnd, y, ox + rightColStart, y + rowH };
         DrawTextW(memDC, L"→", -1, &arrowRc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
 
-        // Right column: new name (+ conflict badge if needed)
-        int rightLimit = width - padX;
+        // Right column: full new name (+ conflict tag if needed).
+        int rightLimit = ox + width - CELL_PAD_X;
         if (isConflict) {
             const wchar_t* tag = (op.status == RenamerCore::OperationStatus::DuplicateTarget)
                 ? L"! Дубликат" : L"! Существует";
             RECT tagRc = { rightLimit - 96, y + 4, rightLimit, y + rowH - 4 };
             SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::Danger));
             DrawTextW(memDC, tag, -1, &tagRc, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
-            rightLimit -= 100;
+            rightLimit -= CONFLICT_TAG_WIDTH;
         }
 
         SelectObject(memDC, mono);
         const wcw::Color newColor = isConflict ? AppTheme::Danger
                                   : (isChanged ? AppTheme::Success : AppTheme::TextMuted);
         SetTextColor(memDC, AppTheme::ToColorRef(newColor));
-        RECT rightRc = { midX + arrowHalf, y, (std::max)(midX + arrowHalf + 20, rightLimit), y + rowH };
+        RECT rightRc = { ox + rightColStart, y, (std::max)(ox + rightColStart + 20, rightLimit), y + rowH };
         const std::wstring newDisplay = op.newName + dirSuffix;
-        DrawTextW(memDC, newDisplay.c_str(), -1, &rightRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
-        }
+        DrawTextW(memDC, newDisplay.c_str(), -1, &rightRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
     }
 
     DeleteObject(hairlinePen);
 
-    SetViewportOrgEx(memDC, 0, 0, nullptr);
     BitBlt(hdc, dirtyRect.left, dirtyRect.top, dirtyW, dirtyH, memDC, 0, 0, SRCCOPY);
     SelectObject(memDC, oldBmp);
     DeleteObject(bmp);

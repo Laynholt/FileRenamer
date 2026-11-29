@@ -42,11 +42,15 @@ public:
 private:
     static LRESULT CALLBACK ContainerProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK ContentProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK ScrollHostSubclassProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                                   UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
 
     LRESULT HandleContainerMessage(UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT HandleContentMessage(UINT message, WPARAM wParam, LPARAM lParam);
 
     void LayoutChildren();
+    void MeasureColumns();
+    void ComputeLayoutColumns(int viewportWidth, int& leftColW, int& rightColW, int& totalW) const;
     void UpdateScrollExtent();
     void PaintContainer(HDC hdc);
     void PaintContent(HDC hdc, const RECT& dirtyRect);
@@ -57,6 +61,7 @@ private:
     std::wstring BuildSummaryText() const;
     int RowHeightPx() const;
     int HeaderHeightPx() const;
+    int HorizontalScrollPx() const;
 
     HWND m_hwnd = nullptr;
     HWND m_scrollView = nullptr;
@@ -69,6 +74,12 @@ private:
     std::vector<RenamerCore::RenameOperation> m_operations;
     std::wstring m_emptyMessage;
     std::size_t m_hiddenCount = 0;
+
+    int m_measuredLeftWidthPx = 0;
+    int m_measuredRightWidthPx = 0;
+    int m_layoutLeftColW = 200;
+    int m_layoutRightColW = 200;
+    int m_lastHeaderScrollX = 0;
 
     int m_hoveredRow = -1;
     int m_selectedRow = -1;

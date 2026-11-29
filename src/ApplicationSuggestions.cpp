@@ -553,18 +553,20 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
             HDC memDC = CreateCompatibleDC(hdc);
             HBITMAP bmp = CreateCompatibleBitmap(hdc, dirtyW, dirtyH);
             HGDIOBJ oldBmp = SelectObject(memDC, bmp);
-            SetViewportOrgEx(memDC, -dirty.left, -dirty.top, nullptr);
 
+            RECT localDirty = { 0, 0, dirtyW, dirtyH };
             HBRUSH bgBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::CardBg));
-            FillRect(memDC, &dirty, bgBrush);
+            FillRect(memDC, &localDirty, bgBrush);
             DeleteObject(bgBrush);
 
             SetBkMode(memDC, TRANSPARENT);
+            const int ox = -dirty.left;
+            const int oy = -dirty.top;
 
             if (app->m_suggestions.empty()) {
                 SelectObject(memDC, app->m_hFont);
                 SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextMuted));
-                RECT emptyRc = { 12, 12, width - 12, 56 };
+                RECT emptyRc = { ox + 12, oy + 12, ox + width - 12, oy + 56 };
                 DrawTextW(memDC, L"Нет подходящих подсказок", -1, &emptyRc,
                           DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
             } else {
@@ -574,17 +576,12 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
                 const int lastRow = (std::min)(count - 1, static_cast<int>(dirty.bottom) / itemH);
                 const bool patterns = (app->m_suggestionTarget == app->m_hPatternEdit);
 
-                {
-                    Gdiplus::Graphics g(memDC);
-                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                    g.TranslateTransform(static_cast<Gdiplus::REAL>(-dirty.left),
-                                         static_cast<Gdiplus::REAL>(-dirty.top));
-                    HPEN hairlinePen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::RowHairline));
+                HPEN hairlinePen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::RowHairline));
 
                 for (int row = firstRow; row <= lastRow; ++row) {
                     const auto& s = app->m_suggestions[static_cast<size_t>(row)];
-                    const int y = row * itemH;
-                    RECT rowRc = { 0, y, width, y + itemH };
+                    const int y = oy + row * itemH;
+                    RECT rowRc = { ox, y, ox + width, y + itemH };
 
                     wcw::Color bg = AppTheme::CardBg;
                     if (row == app->m_hoveredSuggestion) bg = AppTheme::RowHover;
@@ -595,18 +592,18 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
                     DeleteObject(rowBrush);
 
                     if (row == app->m_selectedSuggestion) {
-                        RECT barRc = { 0, y + 4, 3, y + itemH - 4 };
+                        RECT barRc = { ox, y + 4, ox + 3, y + itemH - 4 };
                         HBRUSH barBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::Accent));
                         FillRect(memDC, &barRc, barBrush);
                         DeleteObject(barBrush);
                     }
 
                     HGDIOBJ oldPen = SelectObject(memDC, hairlinePen);
-                    MoveToEx(memDC, 8, y + itemH - 1, nullptr);
-                    LineTo(memDC, width - 8, y + itemH - 1);
+                    MoveToEx(memDC, ox + 8, y + itemH - 1, nullptr);
+                    LineTo(memDC, ox + width - 8, y + itemH - 1);
                     SelectObject(memDC, oldPen);
 
-                    // Badge on right side of line 1.
+                    // Measure badge before entering isolated GDI+ pill block.
                     const std::wstring badge = patterns
                         ? (std::to_wstring(s.matchCount) + L" из " + std::to_wstring(s.totalCount))
                         : (s.replaceWholeField ? L"Шаблон" : s.replacement);
@@ -616,13 +613,19 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
                     GetTextExtentPoint32W(memDC, badge.c_str(), static_cast<int>(badge.size()), &badgeSize);
                     const int pillW = badgeSize.cx + 16;
                     const int pillH = 20;
-                    const int pillX = width - 10 - pillW;
+                    const int pillX = ox + width - 10 - pillW;
                     const int pillY = y + 5;
 
-                    DrawRoundedPill(g, static_cast<float>(pillX), static_cast<float>(pillY),
-                                    static_cast<float>(pillW), static_cast<float>(pillH), 5.0f,
-                                    s.replaceWholeField ? wcw::Color::FromRgb(0x23, 0x3D, 0x34) : AppTheme::BadgeBg);
+                    {
+                        Gdiplus::Graphics g(memDC);
+                        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                        DrawRoundedPill(g, static_cast<float>(pillX), static_cast<float>(pillY),
+                                        static_cast<float>(pillW), static_cast<float>(pillH), 5.0f,
+                                        s.replaceWholeField ? wcw::Color::FromRgb(0x23, 0x3D, 0x34) : AppTheme::BadgeBg);
+                    }
 
+                    SetBkMode(memDC, TRANSPARENT);
+                    SelectObject(memDC, app->m_hSmallFont);
                     SetTextColor(memDC, AppTheme::ToColorRef(s.replaceWholeField ? AppTheme::Success : AppTheme::BadgeText));
                     RECT badgeRc = { pillX, pillY, pillX + pillW, pillY + pillH };
                     DrawTextW(memDC, badge.c_str(), -1, &badgeRc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
@@ -630,7 +633,7 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
                     // Line 1: title
                     SelectObject(memDC, app->m_hBoldFont);
                     SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextPrimary));
-                    RECT titleRc = { 12, y + 4, (std::max)(24, pillX - 10), y + 24 };
+                    RECT titleRc = { ox + 12, y + 4, (std::max)(ox + 24, pillX - 10), y + 24 };
                     DrawTextW(memDC, s.title.c_str(), -1, &titleRc,
                               DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
 
@@ -640,16 +643,14 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
                     const std::wstring subtitle = !s.exampleBefore.empty()
                         ? (s.exampleBefore + L"  →  " + s.exampleAfter)
                         : s.description;
-                    RECT subRc = { 12, y + 24, width - 12, y + itemH - 3 };
+                    RECT subRc = { ox + 12, y + 24, ox + width - 12, y + itemH - 3 };
                     DrawTextW(memDC, subtitle.c_str(), -1, &subRc,
                               DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }
 
                 DeleteObject(hairlinePen);
-                }
             }
 
-            SetViewportOrgEx(memDC, 0, 0, nullptr);
             BitBlt(hdc, dirty.left, dirty.top, dirtyW, dirtyH, memDC, 0, 0, SRCCOPY);
             SelectObject(memDC, oldBmp);
             DeleteObject(bmp);

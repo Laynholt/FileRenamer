@@ -46,12 +46,20 @@ HWND FindControl(HWND parent, int id) {
 }
 
 int ClientWidth(HWND window) { RECT r = {}; GetClientRect(window, &r); return r.right; }
+int ClientHeight(HWND window) { RECT r = {}; GetClientRect(window, &r); return r.bottom; }
 
 int ContentTop(HWND content) {
     RECT r = {};
     GetWindowRect(content, &r);
     MapWindowPoints(nullptr, GetParent(content), reinterpret_cast<POINT*>(&r), 2);
     return r.top;
+}
+
+int ContentLeft(HWND content) {
+    RECT r = {};
+    GetWindowRect(content, &r);
+    MapWindowPoints(nullptr, GetParent(content), reinterpret_cast<POINT*>(&r), 2);
+    return r.left;
 }
 
 struct WindowSearch { DWORD processId; const wchar_t* className; HWND result = nullptr; };
@@ -125,6 +133,7 @@ int wmain(int argc, wchar_t** argv) {
         std::ofstream(fixture / L"ОН ЖИВЁТ ЛУЧШУЮ ЖИЗНЬ! [15] [a1b2c3d4].mp4") << "test";
         std::ofstream(fixture / L"он живёт лучшую жизнь! [16] [9f0e1d2c].mp4") << "test";
         std::ofstream(fixture / L"ОН ЖИВЁТ ЛУЧШУЮ ЖИЗНЬ! [17] [37ec10b8].mp4.download") << "test";
+        std::ofstream(fixture / L"ИНЖЕНЕР СОЗДАЛ ЯДЕРКУ В СРЕДНЕВЕКОВЬЕ С ПОМОЩЬЮ ВЕДЬМ И ЗАХВАТИЛ ВСЮ ИМПЕРИЮ!.mp4") << "test";
         std::ofstream(fixture / L"notes.txt") << "test";
         fs::create_directory(fixture / L"thumbnails");
 
@@ -163,6 +172,19 @@ int wmain(int argc, wchar_t** argv) {
         Require(IsWindowEnabled(control(1011)) != FALSE, "pattern suggestions button is enabled without regex");
         SendMessageW(folderEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(fixture.c_str()));
         Wait([&] { return Text(previewTable).find(L"notes.txt") != std::wstring::npos; }, "folder preview populated");
+
+        // Verify PreviewTable exposes horizontal scrollbar for very long filenames and scrolls cleanly.
+        HWND previewScroll = FindControl(previewTable, 2401);
+        Require(previewScroll != nullptr, "preview ScrollView exists");
+        HWND previewViewport = GetWindow(previewScroll, GW_CHILD);
+        HWND previewContent = previewViewport ? GetWindow(previewViewport, GW_CHILD) : nullptr;
+        Require(previewViewport && previewContent, "preview scroll viewport and content exist");
+        Require(ClientHeight(previewScroll) > ClientHeight(previewViewport),
+                "long filenames reveal horizontal scrollbar in preview table");
+        SendMessageW(previewScroll, WM_MOUSEWHEEL, MAKEWPARAM(MK_SHIFT, static_cast<WORD>(-WHEEL_DELTA)), 0);
+        Wait([&] { return ContentLeft(previewContent) < 0; }, "Shift+Wheel scrolls preview table horizontally");
+        Capture(main, L"ui-artifacts/preview-hscroll.bmp");
+        SendMessageW(previewScroll, WM_MOUSEWHEEL, MAKEWPARAM(MK_SHIFT, static_cast<WORD>(WHEEL_DELTA)), 0);
 
         SendMessageW(main, WM_COMMAND, MAKEWPARAM(1011, BN_CLICKED), reinterpret_cast<LPARAM>(control(1011)));
         HWND popup = nullptr;
@@ -204,6 +226,11 @@ int wmain(int argc, wchar_t** argv) {
         Require(Text(details).find(L"ОН ЖИВЁТ") != std::wstring::npos, "suggestion includes actual filename");
         fs::create_directories(L"ui-artifacts");
         Capture(popup, L"ui-artifacts/suggestions.bmp");
+
+        // Scroll suggestion list slightly down and capture to verify pills/rows stay aligned.
+        SendMessageW(list, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)), 0);
+        Capture(popup, L"ui-artifacts/suggestions-scrolled.bmp");
+        SendMessageW(list, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(WHEEL_DELTA)), 0);
 
         // 2. Enter applies top block suggestion: auto-enables regex AND ignoreCase for mixed-case cluster.
         PostMessageW(patternEdit, WM_KEYDOWN, VK_RETURN, 0);
