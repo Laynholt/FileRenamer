@@ -10,6 +10,7 @@
 #include "RenamerService.h"
 #include "RenameSuggestions.h"
 #include "ToastNotification.h"
+#include "UpdateDialog.h"
 
 #include <atomic>
 #include <memory>
@@ -84,7 +85,8 @@ private:
     void CheckForUpdates();
     void StartUpdateInstallation(const std::wstring& releaseTag);
     void HandleUpdateCheckCompleted(const UpdateCheckResult& result);
-    void HandleUpdateInstallationCompleted(bool success, const std::wstring& errorMessage);
+    void HandleUpdateProgress(const UpdateDownloadProgress& progress);
+    void HandleUpdateInstallationCompleted(bool success, bool canceled, const std::wstring& errorMessage);
     void SetUpdateBusy(bool busy);
     int ShowStyledMessageDialog(const wchar_t* title,
                                 const std::wstring& bodyText,
@@ -144,6 +146,10 @@ private:
 
     PreviewTable m_previewTable;
     ToastNotification m_toast;
+    UpdateDialog m_updateDialog;
+    std::wstring m_pendingUpdateTag;
+    std::wstring m_pendingUpdateVersion;
+    std::shared_ptr<std::atomic_bool> m_updateCancelFlag;
     std::wstring m_previewBadgeText;
     COLORREF m_previewBadgeColor = RGB(156, 163, 175);
 

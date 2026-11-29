@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(FileRenamer
-    VERSION 1.1.0
+    VERSION 1.2.0
     DESCRIPTION "Pattern-based file renamer for Windows"
     LANGUAGES CXX RC
 )
@@ -24,6 +24,7 @@ set(SOURCES
     src/RenameSuggestions.cpp
     src/ToastNotification.cpp
     src/ToolTip.cpp
+    src/UpdateDialog.cpp
     src/UpdateService.cpp
     src/UiRenderer.cpp
     src/resource.rc
@@ -38,6 +39,7 @@ set(HEADERS
     src/RenameSuggestions.h
     src/ToastNotification.h
     src/ToolTip.h
+    src/UpdateDialog.h
     src/UpdateService.h
     src/UiRenderer.h
     src/resource.h
@@ -55,6 +57,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 
 if(WIN32)
     target_link_libraries(${PROJECT_NAME} PRIVATE
+        bcrypt
         comctl32
         dwmapi
         gdi32
@@ -89,16 +92,22 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
 )
 
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E sha256sum $<TARGET_FILE_NAME:${PROJECT_NAME}> > SHA256SUMS.txt
+    WORKING_DIRECTORY $<TARGET_FILE_DIR:${PROJECT_NAME}>
+    COMMENT "Generating SHA256SUMS.txt for FileRenamer.exe"
+)
+
 install(TARGETS ${PROJECT_NAME}
     RUNTIME DESTINATION bin
 )
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(RenamerTests tests/RenamerTests.cpp src/RenamerService.cpp src/RenameSuggestions.cpp)
+    add_executable(RenamerTests tests/RenamerTests.cpp src/RenamerService.cpp src/RenameSuggestions.cpp src/UpdateService.cpp)
     target_include_directories(RenamerTests PRIVATE src)
     target_compile_definitions(RenamerTests PRIVATE UNICODE _UNICODE NOMINMAX)
-    target_link_libraries(RenamerTests PRIVATE shlwapi ole32)
+    target_link_libraries(RenamerTests PRIVATE bcrypt shlwapi ole32 winhttp)
     if(MSVC)
         target_compile_options(RenamerTests PRIVATE /W4 /permissive- /utf-8)
     endif()

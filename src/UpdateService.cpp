@@ -1,6 +1,7 @@
 #include "UpdateService.h"
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <winhttp.h>
 
 #include <algorithm>
@@ -13,7 +14,80 @@ constexpr wchar_t kGitHubHost[] = L"github.com";
 constexpr wchar_t kLatestReleasePath[] = L"/Laynholt/FileRenamer/releases/latest";
 constexpr wchar_t kReleaseDownloadPrefix[] = L"/Laynholt/FileRenamer/releases/download/";
 constexpr wchar_t kReleaseExeName[] = L"FileRenamer.exe";
-constexpr wchar_t kUserAgent[] = L"FileRenamer-Updater/1.0";
+constexpr wchar_t kReleaseChecksumName[] = L"SHA256SUMS.txt";
+constexpr wchar_t kUserAgent[] = L"FileRenamer-Updater/1.2";
+constexpr size_t kMaxChecksumAssetBytes = 64 * 1024;
+constexpr DWORD kDownloadChunkBytes = 32 * 1024;
+
+bool IsCanceled(const std::atomic_bool* cancelFlag) {
+    return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+}
+
+std::wstring LowerAscii(const std::wstring& value) {
+    std::wstring out;
+    out.reserve(value.size());
+    for (wchar_t ch : value) {
+        out.push_back(static_cast<wchar_t>(towlower(ch)));
+    }
+    return out;
+}
+
+bool IsHexChar(char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
+
+char LowerHexChar(char ch) {
+    return (ch >= 'A' && ch <= 'F') ? static_cast<char>(ch - 'A' + 'a') : ch;
+}
+
+std::string TrimAscii(const std::string& value) {
+    size_t start = 0;
+    while (start < value.size() && (value[start] == ' ' || value[start] == '\t' || value[start] == '\r' || value[start] == '\n')) {
+        ++start;
+    }
+    size_t end = value.size();
+    while (end > start && (value[end - 1] == ' ' || value[end - 1] == '\t' || value[end - 1] == '\r' || value[end - 1] == '\n')) {
+        --end;
+    }
+    return value.substr(start, end - start);
+}
+
+bool HasValidPeHeader(const std::wstring& filePath) {
+    HANDLE file = CreateFileW(
+        filePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
+    );
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    LARGE_INTEGER fileSize = {};
+    BYTE header[2] = {};
+    DWORD bytesRead = 0;
+    const bool ok = GetFileSizeEx(file, &fileSize) &&
+                    fileSize.QuadPart >= 64 &&
+                    ReadFile(file, header, sizeof(header), &bytesRead, nullptr) &&
+                    bytesRead == 2 &&
+                    header[0] == 'M' &&
+                    header[1] == 'Z';
+    CloseHandle(file);
+    return ok;
+}
+
+std::uint64_t QueryContentLength(HINTERNET request) {
+    wchar_t buffer[64] = {};
+    DWORD bytes = sizeof(buffer);
+    if (!WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            buffer,
+            &bytes,
+            WINHTTP_NO_HEADER_INDEX)) {
+        return 0;
+    }
+    return _wcstoui64(buffer, nullptr, 10);
+}
 
 class WinHttpHandle {
 public:
@@ -244,9 +318,20 @@ UpdateCheckResult UpdateService::CheckForUpdates(const std::wstring& currentVers
     return result;
 }
 
-bool UpdateService::DownloadReleaseExecutable(const std::wstring& tag, const std::wstring& destinationPath, std::wstring& errorMessage) const {
+bool UpdateService::DownloadReleaseExecutable(const std::wstring& tag,
+                                              const std::wstring& destinationPath,
+                                              std::wstring& errorMessage,
+                                              const ProgressCallback& onProgress,
+                                              const std::atomic_bool* cancelFlag,
+                                              int attempt,
+                                              int maxAttempts) const {
     if (tag.empty() || destinationPath.empty()) {
         errorMessage = L"Неверные параметры загрузки обновления";
+        return false;
+    }
+
+    if (IsCanceled(cancelFlag)) {
+        errorMessage = L"Загрузка отменена";
         return false;
     }
 
@@ -263,6 +348,7 @@ bool UpdateService::DownloadReleaseExecutable(const std::wstring& tag, const std
         errorMessage = L"Не удалось инициализировать WinHTTP: " + FormatWin32Error(GetLastError());
         return false;
     }
+    WinHttpSetTimeouts(session.get(), 10000, 10000, 15000, 30000);
 
     WinHttpHandle connection(WinHttpConnect(session.get(), kGitHubHost, INTERNET_DEFAULT_HTTPS_PORT, 0));
     if (!connection) {
@@ -321,6 +407,19 @@ bool UpdateService::DownloadReleaseExecutable(const std::wstring& tag, const std
         return false;
     }
 
+    const std::uint64_t totalBytes = QueryContentLength(request.get());
+    std::uint64_t downloadedBytes = 0;
+
+    if (onProgress) {
+        onProgress(UpdateDownloadProgress{
+            UpdateDownloadProgress::Stage::Downloading,
+            downloadedBytes,
+            totalBytes,
+            attempt,
+            maxAttempts
+        });
+    }
+
     HANDLE fileHandle = CreateFileW(
         destinationPath.c_str(),
         GENERIC_WRITE,
@@ -335,8 +434,15 @@ bool UpdateService::DownloadReleaseExecutable(const std::wstring& tag, const std
         return false;
     }
 
+    std::vector<BYTE> buffer(kDownloadChunkBytes);
     bool readOk = true;
     while (true) {
+        if (IsCanceled(cancelFlag)) {
+            errorMessage = L"Загрузка отменена";
+            readOk = false;
+            break;
+        }
+
         DWORD bytesAvailable = 0;
         if (!WinHttpQueryDataAvailable(request.get(), &bytesAvailable)) {
             errorMessage = L"Ошибка получения данных обновления: " + FormatWin32Error(GetLastError());
@@ -348,11 +454,15 @@ bool UpdateService::DownloadReleaseExecutable(const std::wstring& tag, const std
             break;
         }
 
-        std::vector<BYTE> buffer(bytesAvailable);
+        const DWORD toRead = (std::min)(bytesAvailable, static_cast<DWORD>(buffer.size()));
         DWORD bytesRead = 0;
-        if (!WinHttpReadData(request.get(), buffer.data(), bytesAvailable, &bytesRead)) {
+        if (!WinHttpReadData(request.get(), buffer.data(), toRead, &bytesRead)) {
             errorMessage = L"Ошибка чтения данных обновления: " + FormatWin32Error(GetLastError());
             readOk = false;
+            break;
+        }
+
+        if (bytesRead == 0) {
             break;
         }
 
@@ -361,6 +471,17 @@ bool UpdateService::DownloadReleaseExecutable(const std::wstring& tag, const std
             errorMessage = L"Ошибка записи файла обновления: " + FormatWin32Error(GetLastError());
             readOk = false;
             break;
+        }
+
+        downloadedBytes += bytesWritten;
+        if (onProgress) {
+            onProgress(UpdateDownloadProgress{
+                UpdateDownloadProgress::Stage::Downloading,
+                downloadedBytes,
+                totalBytes,
+                attempt,
+                maxAttempts
+            });
         }
     }
 
@@ -371,7 +492,367 @@ bool UpdateService::DownloadReleaseExecutable(const std::wstring& tag, const std
         return false;
     }
 
+    if (totalBytes > 0 && downloadedBytes != totalBytes) {
+        DeleteFileW(destinationPath.c_str());
+        errorMessage = L"Файл обновления загружен не полностью";
+        return false;
+    }
+
     return true;
+}
+
+bool UpdateService::DownloadReleaseTextAsset(const std::wstring& tag,
+                                             const std::wstring& assetName,
+                                             std::string& contentOut,
+                                             std::wstring& errorMessage,
+                                             const std::atomic_bool* cancelFlag) const {
+    contentOut.clear();
+    if (tag.empty() || assetName.empty()) {
+        errorMessage = L"Неверные параметры загрузки файла контрольных сумм";
+        return false;
+    }
+
+    if (IsCanceled(cancelFlag)) {
+        errorMessage = L"Загрузка отменена";
+        return false;
+    }
+
+    const std::wstring requestPath = std::wstring(kReleaseDownloadPrefix) + tag + L"/" + assetName;
+
+    WinHttpHandle session(WinHttpOpen(
+        kUserAgent,
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0
+    ));
+    if (!session) {
+        errorMessage = L"Не удалось инициализировать WinHTTP: " + FormatWin32Error(GetLastError());
+        return false;
+    }
+    WinHttpSetTimeouts(session.get(), 10000, 10000, 15000, 20000);
+
+    WinHttpHandle connection(WinHttpConnect(session.get(), kGitHubHost, INTERNET_DEFAULT_HTTPS_PORT, 0));
+    if (!connection) {
+        errorMessage = L"Не удалось подключиться к GitHub: " + FormatWin32Error(GetLastError());
+        return false;
+    }
+
+    WinHttpHandle request(WinHttpOpenRequest(
+        connection.get(),
+        L"GET",
+        requestPath.c_str(),
+        nullptr,
+        WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES,
+        WINHTTP_FLAG_SECURE
+    ));
+    if (!request) {
+        errorMessage = L"Не удалось создать HTTP-запрос: " + FormatWin32Error(GetLastError());
+        return false;
+    }
+
+    if (!WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr)) {
+        errorMessage = L"Не удалось загрузить " + assetName + L": " + FormatWin32Error(GetLastError());
+        return false;
+    }
+
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    if (!WinHttpQueryHeaders(
+            request.get(),
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &statusCode,
+            &statusSize,
+            WINHTTP_NO_HEADER_INDEX)) {
+        errorMessage = L"Не удалось получить HTTP-статус для " + assetName;
+        return false;
+    }
+
+    if (statusCode != 200) {
+        std::wstringstream stream;
+        stream << L"Файл " << assetName << L" недоступен в релизе (HTTP " << statusCode << L")";
+        errorMessage = stream.str();
+        return false;
+    }
+
+    std::vector<char> buffer(4096);
+    while (true) {
+        if (IsCanceled(cancelFlag)) {
+            errorMessage = L"Загрузка отменена";
+            return false;
+        }
+
+        DWORD bytesAvailable = 0;
+        if (!WinHttpQueryDataAvailable(request.get(), &bytesAvailable)) {
+            errorMessage = L"Ошибка чтения " + assetName + L": " + FormatWin32Error(GetLastError());
+            return false;
+        }
+        if (bytesAvailable == 0) {
+            break;
+        }
+
+        const DWORD toRead = (std::min)(bytesAvailable, static_cast<DWORD>(buffer.size()));
+        DWORD bytesRead = 0;
+        if (!WinHttpReadData(request.get(), buffer.data(), toRead, &bytesRead)) {
+            errorMessage = L"Ошибка чтения " + assetName + L": " + FormatWin32Error(GetLastError());
+            return false;
+        }
+        if (bytesRead == 0) {
+            break;
+        }
+        if (contentOut.size() + bytesRead > kMaxChecksumAssetBytes) {
+            errorMessage = L"Файл " + assetName + L" имеет неожиданно большой размер";
+            return false;
+        }
+        contentOut.append(buffer.data(), bytesRead);
+    }
+
+    return true;
+}
+
+bool UpdateService::DownloadAndVerifyRelease(const std::wstring& tag,
+                                             const std::wstring& destinationPath,
+                                             std::wstring& errorMessage,
+                                             const ProgressCallback& onProgress,
+                                             const std::atomic_bool* cancelFlag,
+                                             int maxAttempts) const {
+    const int attempts = (std::max)(1, maxAttempts);
+    if (onProgress) {
+        onProgress(UpdateDownloadProgress{
+            UpdateDownloadProgress::Stage::FetchingChecksum, 0, 0, 1, attempts
+        });
+    }
+
+    std::string checksumContent;
+    if (!DownloadReleaseTextAsset(tag, kReleaseChecksumName, checksumContent, errorMessage, cancelFlag)) {
+        return false;
+    }
+
+    const std::wstring expectedHash = ParseExpectedSha256(checksumContent, kReleaseExeName);
+    if (expectedHash.empty()) {
+        errorMessage = L"Не удалось найти корректную SHA-256 контрольную сумму для FileRenamer.exe в SHA256SUMS.txt";
+        return false;
+    }
+
+    std::wstring lastError;
+    for (int attempt = 1; attempt <= attempts; ++attempt) {
+        if (IsCanceled(cancelFlag)) {
+            DeleteFileW(destinationPath.c_str());
+            errorMessage = L"Загрузка отменена";
+            return false;
+        }
+
+        if (attempt > 1 && onProgress) {
+            onProgress(UpdateDownloadProgress{
+                UpdateDownloadProgress::Stage::Retrying, 0, 0, attempt, attempts
+            });
+        }
+
+        std::wstring downloadError;
+        if (!DownloadReleaseExecutable(tag, destinationPath, downloadError, onProgress, cancelFlag, attempt, attempts)) {
+            DeleteFileW(destinationPath.c_str());
+            if (IsCanceled(cancelFlag)) {
+                errorMessage = L"Загрузка отменена";
+                return false;
+            }
+            lastError = downloadError;
+            continue;
+        }
+
+        if (onProgress) {
+            onProgress(UpdateDownloadProgress{
+                UpdateDownloadProgress::Stage::Verifying, 0, 0, attempt, attempts
+            });
+        }
+
+        if (!HasValidPeHeader(destinationPath)) {
+            DeleteFileW(destinationPath.c_str());
+            lastError = L"Загруженный файл повреждён (некорректный исполняемый файл)";
+            continue;
+        }
+
+        std::wstring actualHash;
+        std::wstring hashError;
+        if (!ComputeFileSha256(destinationPath, actualHash, hashError)) {
+            DeleteFileW(destinationPath.c_str());
+            lastError = hashError;
+            continue;
+        }
+
+        if (actualHash == expectedHash) {
+            return true;
+        }
+
+        DeleteFileW(destinationPath.c_str());
+        lastError = L"Контрольная сумма SHA-256 загруженного файла не совпала. Текущая версия сохранена без изменений.";
+    }
+
+    errorMessage = lastError.empty() ? L"Не удалось загрузить и проверить обновление" : lastError;
+    return false;
+}
+
+bool UpdateService::ComputeFileSha256(const std::wstring& filePath,
+                                      std::wstring& hexOut,
+                                      std::wstring& errorMessage) {
+    hexOut.clear();
+    HANDLE file = CreateFileW(
+        filePath.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr
+    );
+    if (file == INVALID_HANDLE_VALUE) {
+        errorMessage = L"Не удалось открыть файл для проверки SHA-256: " + FormatWin32Error(GetLastError());
+        return false;
+    }
+
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    auto cleanup = [&]() {
+        if (hash) BCryptDestroyHash(hash);
+        if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+        CloseHandle(file);
+    };
+
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) {
+        errorMessage = L"Не удалось инициализировать SHA-256 провайдер Windows";
+        cleanup();
+        return false;
+    }
+
+    DWORD objectSize = 0;
+    DWORD hashLength = 0;
+    DWORD dataLen = 0;
+    if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objectSize), sizeof(objectSize), &dataLen, 0) < 0 ||
+        BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashLength), sizeof(hashLength), &dataLen, 0) < 0 ||
+        hashLength != 32) {
+        errorMessage = L"Не удалось получить параметры SHA-256";
+        cleanup();
+        return false;
+    }
+
+    std::vector<BYTE> hashObject(objectSize);
+    std::vector<BYTE> digest(hashLength);
+    if (BCryptCreateHash(alg, &hash, hashObject.data(), objectSize, nullptr, 0, 0) < 0) {
+        errorMessage = L"Не удалось создать объект SHA-256";
+        cleanup();
+        return false;
+    }
+
+    std::vector<BYTE> buffer(64 * 1024);
+    DWORD bytesRead = 0;
+    for (;;) {
+        if (!ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead, nullptr)) {
+            errorMessage = L"Ошибка чтения файла при проверке SHA-256: " + FormatWin32Error(GetLastError());
+            cleanup();
+            return false;
+        }
+        if (bytesRead == 0) {
+            break;
+        }
+        if (BCryptHashData(hash, buffer.data(), bytesRead, 0) < 0) {
+            errorMessage = L"Ошибка вычисления SHA-256";
+            cleanup();
+            return false;
+        }
+    }
+
+    if (BCryptFinishHash(hash, digest.data(), hashLength, 0) < 0) {
+        errorMessage = L"Ошибка завершения вычисления SHA-256";
+        cleanup();
+        return false;
+    }
+
+    static constexpr wchar_t kHexDigits[] = L"0123456789abcdef";
+    hexOut.reserve(64);
+    for (BYTE byte : digest) {
+        hexOut.push_back(kHexDigits[(byte >> 4) & 0x0F]);
+        hexOut.push_back(kHexDigits[byte & 0x0F]);
+    }
+
+    cleanup();
+    return true;
+}
+
+std::wstring UpdateService::ParseExpectedSha256(const std::string& checksumContent,
+                                                const std::wstring& targetFileName) {
+    std::string content = checksumContent;
+    if (content.size() >= 3 &&
+        static_cast<unsigned char>(content[0]) == 0xEF &&
+        static_cast<unsigned char>(content[1]) == 0xBB &&
+        static_cast<unsigned char>(content[2]) == 0xBF) {
+        content.erase(0, 3);
+    }
+
+    const std::wstring targetLower = LowerAscii(targetFileName);
+    std::vector<std::string> nonEmptyLines;
+    std::istringstream stream(content);
+    std::string rawLine;
+    while (std::getline(stream, rawLine)) {
+        std::string line = TrimAscii(rawLine);
+        if (!line.empty()) {
+            nonEmptyLines.push_back(std::move(line));
+        }
+    }
+
+    for (const std::string& line : nonEmptyLines) {
+        if (line.size() < 64) {
+            continue;
+        }
+
+        bool validHex = true;
+        std::wstring hash;
+        hash.reserve(64);
+        for (size_t i = 0; i < 64; ++i) {
+            if (!IsHexChar(line[i])) {
+                validHex = false;
+                break;
+            }
+            hash.push_back(static_cast<wchar_t>(LowerHexChar(line[i])));
+        }
+        if (!validHex) {
+            continue;
+        }
+
+        if (line.size() == 64) {
+            if (nonEmptyLines.size() == 1) {
+                return hash;
+            }
+            continue;
+        }
+
+        if (line[64] != ' ' && line[64] != '\t') {
+            continue;
+        }
+
+        std::string namePart = TrimAscii(line.substr(64));
+        if (!namePart.empty() && namePart.front() == '*') {
+            namePart.erase(0, 1);
+        }
+
+        const size_t slashPos = namePart.find_last_of("/\\");
+        if (slashPos != std::string::npos) {
+            namePart = namePart.substr(slashPos + 1);
+        }
+
+        std::wstring wideName;
+        wideName.reserve(namePart.size());
+        for (unsigned char ch : namePart) {
+            wideName.push_back(static_cast<wchar_t>(ch));
+        }
+
+        if (LowerAscii(wideName) == targetLower) {
+            return hash;
+        }
+    }
+
+    return L"";
 }
 
 bool UpdateService::LaunchUpdaterProcess(DWORD currentProcessId,
@@ -391,18 +872,18 @@ bool UpdateService::LaunchUpdaterProcess(DWORD currentProcessId,
     script << L"try {";
     script << L"while (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 500 };";
     script << L"Copy-Item -LiteralPath $download -Destination $target -Force;";
-    script << L"if (!(Test-Path -LiteralPath $target)) { throw 'Updated executable was not written.' };";
+    script << L"if (!(Test-Path -LiteralPath $target)) { throw 'Не удалось записать обновлённый файл.' };";
     script << L"Start-Process -FilePath $target -ErrorAction Stop | Out-Null;";
     script << L"Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue;";
     script << L"} catch {";
     script << L"Add-Type -AssemblyName System.Windows.Forms;";
-    script << L"[System.Windows.Forms.MessageBox]::Show('Update installation failed.' + [Environment]::NewLine + [Environment]::NewLine + $_.Exception.Message, 'Update error') | Out-Null;";
+    script << L"[System.Windows.Forms.MessageBox]::Show('Не удалось установить обновление.' + [Environment]::NewLine + [Environment]::NewLine + $_.Exception.Message, 'Ошибка обновления') | Out-Null;";
     script << L"exit 1;";
     script << L"}";
 
     const std::wstring powerShellPath = GetWindowsPowerShellPath();
     if (powerShellPath.empty()) {
-        errorMessage = L"Failed to resolve the PowerShell executable path.";
+        errorMessage = L"Не удалось найти системный PowerShell.";
         return false;
     }
 
@@ -450,6 +931,7 @@ bool UpdateService::ResolveLatestReleaseTag(std::wstring& latestTag, std::wstrin
         errorMessage = L"Не удалось инициализировать WinHTTP: " + FormatWin32Error(GetLastError());
         return false;
     }
+    WinHttpSetTimeouts(session.get(), 10000, 10000, 15000, 20000);
 
     WinHttpHandle connection(WinHttpConnect(session.get(), kGitHubHost, INTERNET_DEFAULT_HTTPS_PORT, 0));
     if (!connection) {

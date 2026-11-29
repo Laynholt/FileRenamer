@@ -104,9 +104,11 @@ constexpr UINT WM_APP_FOLDER_CONTENT_CHANGED = WM_APP + 1;
 constexpr UINT WM_APP_UPDATE_CHECK_COMPLETED = WM_APP + 2;
 constexpr UINT WM_APP_UPDATE_INSTALL_COMPLETED = WM_APP + 3;
 constexpr UINT WM_APP_SYNC_EXPLORER = WM_APP + 4;
+constexpr UINT WM_APP_UPDATE_PROGRESS = WM_APP + 5;
 
 struct UpdateInstallResult {
     bool success;
+    bool canceled;
     std::wstring errorMessage;
 };
 
@@ -383,6 +385,10 @@ void Application::Shutdown() {
     if (m_hSuggestionWindow && IsWindow(m_hSuggestionWindow)) DestroyWindow(m_hSuggestionWindow);
     m_hSuggestionWindow = nullptr;
 
+    if (m_updateCancelFlag) {
+        m_updateCancelFlag->store(true, std::memory_order_relaxed);
+    }
+    m_updateDialog.Destroy();
     m_toast.Destroy();
     m_previewTable.Destroy();
 
@@ -454,11 +460,20 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
 
+    case WM_APP_UPDATE_PROGRESS:
+        {
+            std::unique_ptr<UpdateDownloadProgress> progress(reinterpret_cast<UpdateDownloadProgress*>(lParam));
+            if (progress) {
+                HandleUpdateProgress(*progress);
+            }
+        }
+        return 0;
+
     case WM_APP_UPDATE_INSTALL_COMPLETED:
         {
             std::unique_ptr<UpdateInstallResult> result(reinterpret_cast<UpdateInstallResult*>(lParam));
             if (result) {
-                HandleUpdateInstallationCompleted(result->success, result->errorMessage);
+                HandleUpdateInstallationCompleted(result->success, result->canceled, result->errorMessage);
             }
         }
         return 0;
@@ -1101,9 +1116,43 @@ void Application::ShowStyledMessage(const std::wstring& title, const std::wstrin
 }
 
 void Application::CheckForUpdates() {
-    if (m_updateBusy) return;
+    if (m_updateBusy) {
+        if (m_updateDialog.GetHwnd()) {
+            ShowWindow(m_updateDialog.GetHwnd(), SW_SHOWNORMAL);
+            SetForegroundWindow(m_updateDialog.GetHwnd());
+        }
+        return;
+    }
+
+    UpdateDialog::Callbacks callbacks;
+    callbacks.onInstall = [this]() {
+        if (!m_pendingUpdateTag.empty()) {
+            StartUpdateInstallation(m_pendingUpdateTag);
+        }
+    };
+    callbacks.onRetry = [this]() {
+        if (!m_pendingUpdateTag.empty()) {
+            StartUpdateInstallation(m_pendingUpdateTag);
+        } else {
+            CheckForUpdates();
+        }
+    };
+    callbacks.onCancel = [this]() {
+        if (m_updateCancelFlag) {
+            m_updateCancelFlag->store(true, std::memory_order_relaxed);
+        }
+    };
+    callbacks.onClose = [this]() {
+        if (!m_updateBusy) {
+            m_pendingUpdateTag.clear();
+            m_pendingUpdateVersion.clear();
+        }
+    };
+    m_updateDialog.SetCallbacks(std::move(callbacks));
+
     SetUpdateBusy(true);
     SetStatusText(L"Проверка обновлений...");
+    m_updateDialog.ShowChecking(m_hWnd, m_hInstance, APP_VERSION);
 
     const HWND targetWindow = m_hWnd;
     std::thread([targetWindow]() {
@@ -1116,10 +1165,29 @@ void Application::CheckForUpdates() {
 }
 
 void Application::StartUpdateInstallation(const std::wstring& releaseTag) {
+    if (releaseTag.empty()) return;
+
+    SetUpdateBusy(true);
     SetStatusText(L"Загрузка обновления...");
+    m_updateCancelFlag = std::make_shared<std::atomic_bool>(false);
+    const auto cancelFlag = m_updateCancelFlag;
+
+    UpdateDownloadProgress initialProgress;
+    initialProgress.stage = UpdateDownloadProgress::Stage::FetchingChecksum;
+    initialProgress.attempt = 1;
+    initialProgress.maxAttempts = 2;
+    m_updateDialog.ShowDownloading(m_hWnd, m_hInstance, m_pendingUpdateVersion, initialProgress);
 
     const HWND targetWindow = m_hWnd;
-    std::thread([targetWindow, releaseTag]() {
+    std::thread([targetWindow, releaseTag, cancelFlag]() {
+        auto postProgress = [targetWindow](const UpdateDownloadProgress& progress) {
+            auto* copy = new UpdateDownloadProgress(progress);
+            if (!targetWindow || !IsWindow(targetWindow) ||
+                !PostMessageW(targetWindow, WM_APP_UPDATE_PROGRESS, 0, reinterpret_cast<LPARAM>(copy))) {
+                delete copy;
+            }
+        };
+
         auto postResult = [targetWindow](UpdateInstallResult* result) {
             if (!targetWindow || !IsWindow(targetWindow) ||
                 !PostMessageW(targetWindow, WM_APP_UPDATE_INSTALL_COMPLETED, 0, reinterpret_cast<LPARAM>(result))) {
@@ -1127,13 +1195,13 @@ void Application::StartUpdateInstallation(const std::wstring& releaseTag) {
             }
         };
 
-        auto* result = new UpdateInstallResult{ false, L"" };
+        auto* result = new UpdateInstallResult{ false, false, L"" };
         UpdateService updateService;
 
         wchar_t tempPath[MAX_PATH] = {};
         const DWORD tempPathLength = GetTempPathW(MAX_PATH, tempPath);
         if (tempPathLength == 0 || tempPathLength >= MAX_PATH) {
-            result->errorMessage = L"Failed to resolve the temp directory.";
+            result->errorMessage = L"Не удалось определить временную папку Windows.";
             postResult(result);
             return;
         }
@@ -1144,16 +1212,35 @@ void Application::StartUpdateInstallation(const std::wstring& releaseTag) {
         }
         downloadedExePath += L"FileRenamer_update.exe";
 
-        if (!updateService.DownloadReleaseExecutable(releaseTag, downloadedExePath, result->errorMessage)) {
+        ULONGLONG lastTick = 0;
+        UpdateDownloadProgress::Stage lastStage = UpdateDownloadProgress::Stage::FetchingChecksum;
+        auto onProgress = [&](const UpdateDownloadProgress& progress) {
+            const ULONGLONG now = GetTickCount64();
+            const bool stageChanged = progress.stage != lastStage;
+            const bool completed = progress.totalBytes > 0 && progress.bytesDownloaded >= progress.totalBytes;
+            if (stageChanged || completed || lastTick == 0 || (now - lastTick) >= 65) {
+                lastTick = now;
+                lastStage = progress.stage;
+                postProgress(progress);
+            }
+        };
+
+        if (!updateService.DownloadAndVerifyRelease(
+                releaseTag, downloadedExePath, result->errorMessage, onProgress, cancelFlag.get(), 2)) {
+            result->canceled = cancelFlag->load(std::memory_order_relaxed);
             postResult(result);
             return;
         }
+
+        postProgress(UpdateDownloadProgress{
+            UpdateDownloadProgress::Stage::Launching, 100, 100, 1, 1
+        });
 
         wchar_t currentExePath[MAX_PATH] = {};
         const DWORD currentExePathLength = GetModuleFileNameW(nullptr, currentExePath, MAX_PATH);
         if (currentExePathLength == 0 || currentExePathLength >= MAX_PATH) {
             DeleteFileW(downloadedExePath.c_str());
-            result->errorMessage = L"Failed to resolve the current executable path.";
+            result->errorMessage = L"Не удалось определить путь к текущему исполняемому файлу.";
             postResult(result);
             return;
         }
@@ -1170,52 +1257,56 @@ void Application::StartUpdateInstallation(const std::wstring& releaseTag) {
 }
 
 void Application::HandleUpdateCheckCompleted(const UpdateCheckResult& checkResult) {
-    const wchar_t* checkUpdatesTitle = L"Update Check";
+    SetUpdateBusy(false);
 
     if (!checkResult.success) {
-        SetUpdateBusy(false);
-        std::wstring message = L"Failed to check for updates.\r\n\r\n" + checkResult.errorMessage;
-        ShowStyledMessageDialog(checkUpdatesTitle, message, L"Close");
-        SetStatusText(L"Update check failed");
+        m_pendingUpdateTag.clear();
+        m_pendingUpdateVersion.clear();
+        m_updateDialog.ShowError(m_hWnd, m_hInstance, L"Ошибка проверки обновлений", checkResult.errorMessage, true);
+        SetStatusText(L"Не удалось проверить обновления");
         return;
     }
 
     const std::wstring latestVersion = checkResult.latestVersion.empty() ? checkResult.latestTag : checkResult.latestVersion;
     if (!checkResult.updateAvailable) {
-        SetUpdateBusy(false);
-        std::wstring message = L"You already have the latest version.";
-        if (!latestVersion.empty()) {
-            message += L"\r\n\r\nCurrent version: ";
-            message += APP_VERSION;
-            message += L"\r\nLatest release: " + latestVersion;
-        }
-        ShowStyledMessageDialog(checkUpdatesTitle, message, L"Close");
-        SetStatusText(L"Already up to date");
+        m_pendingUpdateTag.clear();
+        m_pendingUpdateVersion.clear();
+        m_updateDialog.ShowUpToDate(m_hWnd, m_hInstance, APP_VERSION, latestVersion);
+        SetStatusText(L"Установлена последняя версия");
         return;
     }
 
-    std::wstring message = L"A new version is available: " + (latestVersion.empty() ? checkResult.latestTag : latestVersion) +
-        L"\r\nCurrent version: " + APP_VERSION + L"\r\n\r\nDownload and install the update now?";
-
-    const int userDecision = ShowStyledMessageDialog(checkUpdatesTitle, message, L"Download", L"Cancel");
-    if (userDecision != IDYES) {
-        SetUpdateBusy(false);
-        SetStatusText(L"Update canceled");
-        return;
-    }
-
-    StartUpdateInstallation(checkResult.latestTag);
+    m_pendingUpdateTag = checkResult.latestTag;
+    m_pendingUpdateVersion = latestVersion;
+    m_updateDialog.ShowAvailable(m_hWnd, m_hInstance, APP_VERSION, latestVersion);
+    SetStatusText(L"Доступно обновление: " + latestVersion);
 }
 
-void Application::HandleUpdateInstallationCompleted(bool success, const std::wstring& errorMessage) {
-    const wchar_t* updateTitle = L"Update";
-    if (!success) {
+void Application::HandleUpdateProgress(const UpdateDownloadProgress& progress) {
+    m_updateDialog.UpdateProgress(progress);
+}
+
+void Application::HandleUpdateInstallationCompleted(bool success, bool canceled, const std::wstring& errorMessage) {
+    m_updateCancelFlag.reset();
+
+    if (canceled) {
         SetUpdateBusy(false);
-        ShowStyledMessageDialog(updateTitle, L"Failed to start the update installer.\r\n\r\n" + errorMessage, L"Close");
-        SetStatusText(L"Update failed");
+        m_updateDialog.Close();
+        SetStatusText(L"Обновление отменено");
+        m_toast.Show(m_hWnd, m_hInstance, ToastNotification::Kind::Info,
+                     L"Обновление отменено", L"Текущая версия сохранена без изменений");
         return;
     }
-    SetStatusText(L"Updater started. Closing the application...");
+
+    if (!success) {
+        SetUpdateBusy(false);
+        m_updateDialog.ShowError(m_hWnd, m_hInstance, L"Не удалось установить обновление", errorMessage, true);
+        SetStatusText(L"Ошибка обновления");
+        return;
+    }
+
+    SetStatusText(L"Запуск установщика обновления...");
+    m_updateDialog.Destroy();
     DestroyWindow(m_hWnd);
 }
 

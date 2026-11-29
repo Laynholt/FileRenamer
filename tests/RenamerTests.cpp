@@ -1,5 +1,6 @@
 #include "RenamerService.h"
 #include "RenameSuggestions.h"
+#include "UpdateService.h"
 #include <windows.h>
 #include <filesystem>
 #include <fstream>
@@ -458,6 +459,60 @@ void UnnumberedAndMixedFormatSuggestionTests() {
     }
 }
 
+void UpdateHashTests() {
+    Fixture f;
+    {
+        const fs::path abcPath = f.path / L"abc.bin";
+        {
+            std::ofstream out(abcPath, std::ios::binary);
+            out.write("abc", 3);
+        }
+        std::wstring hash;
+        std::wstring err;
+        Require(UpdateService::ComputeFileSha256(abcPath.wstring(), hash, err), "SHA-256 of abc succeeds");
+        Require(hash == L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "SHA-256 of abc matches NIST vector");
+    }
+    {
+        const fs::path emptyPath = f.path / L"empty.bin";
+        {
+            std::ofstream out(emptyPath, std::ios::binary);
+        }
+        std::wstring hash;
+        std::wstring err;
+        Require(UpdateService::ComputeFileSha256(emptyPath.wstring(), hash, err), "SHA-256 of empty file succeeds");
+        Require(hash == L"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "SHA-256 of empty file matches NIST vector");
+    }
+    {
+        const std::string standard =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  FileRenamer.exe\n";
+        Require(UpdateService::ParseExpectedSha256(standard) ==
+                L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "parse standard SHA256SUMS.txt");
+
+        const std::string bomUpperMulti =
+            "\xEF\xBB\xBF"
+            "0000000000000000000000000000000000000000000000000000000000000000  other.zip\r\n"
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *filerenamer.exe\r\n";
+        Require(UpdateService::ParseExpectedSha256(bomUpperMulti) ==
+                L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "parse UTF-8 BOM, uppercase, binary asterisk, and case-insensitive filename");
+
+        const std::string pathPrefix =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  ./bin/FileRenamer.exe\n";
+        Require(UpdateService::ParseExpectedSha256(pathPrefix) ==
+                L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "parse entry with relative path prefix");
+
+        Require(UpdateService::ParseExpectedSha256("not-a-hash  FileRenamer.exe\n").empty(),
+                "reject malformed hash");
+        Require(UpdateService::ParseExpectedSha256(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  Other.exe\n").empty(),
+                "reject checksum file missing target filename");
+    }
+}
+
 int main() {
     try {
         CounterTests();
@@ -472,6 +527,7 @@ int main() {
         SmartReplacementTemplateTests();
         ReviewFixRegressionTests();
         UnnumberedAndMixedFormatSuggestionTests();
+        UpdateHashTests();
         std::cout << "All renamer tests passed\n";
         return 0;
     } catch (const std::exception& error) {
