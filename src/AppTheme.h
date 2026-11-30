@@ -111,6 +111,7 @@ inline wcw::StyleOverride AccentButtonOnCard() {
     s.hover           = AccentHover;
     s.pressed         = AccentPressed;
     s.border          = Accent;
+    s.borderWidthDip  = 0.0f;
     s.foreground      = wcw::Color::FromRgb(0xFF, 0xFF, 0xFF);
     s.surface         = CardBg;
     s.cornerRadiusDip = 6.0f;
@@ -120,6 +121,7 @@ inline wcw::StyleOverride AccentButtonOnCard() {
 inline wcw::StyleOverride CheckboxOnCard() {
     wcw::StyleOverride s;
     s.background       = CardBg;
+    s.surface          = CardBg;
     s.hover            = wcw::Color::FromRgb(0x2E, 0x2E, 0x36);
     s.pressed          = wcw::Color::FromRgb(0x27, 0x27, 0x2E);
     s.border           = wcw::Color::FromRgb(0x52, 0x52, 0x60);
@@ -132,6 +134,8 @@ inline wcw::StyleOverride CheckboxOnCard() {
 
 inline void ConfigureScrollView(wcw::ScrollViewOptions& options, wcw::Color bg = RowEven) {
     options.appearance.background            = bg;
+    options.appearance.surface               = bg;
+    options.appearance.cornerRadiusDip       = 0.0f;
     options.appearance.focusWidthDip         = 0.0f;
     options.trackAppearance.background       = wcw::Color::FromRgb(0x26, 0x26, 0x2D);
     options.trackAppearance.trackThicknessDip = 4.0f;

@@ -14,9 +14,11 @@
 
 #include <windowsx.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <objbase.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 
 #include <algorithm>
@@ -37,7 +39,7 @@ namespace {
 const wchar_t* WINDOW_CLASS_NAME = L"FileRenamerWinApiClass";
 const wchar_t* INFO_WINDOW_CLASS_NAME = L"FileRenamerInfoWindowClass";
 const wchar_t* MESSAGE_WINDOW_CLASS_NAME = L"FileRenamerMessageWindowClass";
-const wchar_t* APP_VERSION = L"1.2.0";
+const wchar_t* APP_VERSION = L"1.2.1";
 
 enum ControlId {
     ID_FOLDER_EDIT = 1001,
@@ -76,12 +78,17 @@ enum MessageControlId {
 struct InfoWindowState {
     Application* owner;
     int kind;
-    HWND textControl;
     HWND closeButton;
     HWND checkUpdatesButton;
-    std::wstring text;
-    HFONT font;
-    HBRUSH editBrush;
+    HFONT headingFont;
+    HFONT sectionFont;
+    HFONT bodyFont;
+    HFONT smallFont;
+    HFONT keyFont;
+    HICON appIcon;
+    RECT linkRect;
+    bool linkHovered;
+    bool trackingMouse;
 };
 
 struct MessageWindowState {
@@ -184,6 +191,86 @@ void CopyEditSelectionToClipboard(HWND editControl) {
 
 HWND g_activeContextEdit = nullptr;
 
+constexpr DWORD kDwmUseImmersiveDarkMode = 20;
+constexpr wchar_t kRepoDisplayText[] = L"github.com/Laynholt/FileRenamer";
+constexpr wchar_t kRepoUrl[] = L"https://github.com/Laynholt/FileRenamer";
+
+void EnableDarkTitleBar(HWND hwnd) {
+    if (!hwnd) return;
+    const BOOL darkMode = TRUE;
+    DwmSetWindowAttribute(hwnd, kDwmUseImmersiveDarkMode, &darkMode, sizeof(darkMode));
+}
+
+void AddInfoRoundedPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
+    if (w <= 0.0f || h <= 0.0f) return;
+    r = (std::min)(r, (std::min)(w, h) * 0.5f);
+    if (r <= 0.0f) {
+        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+        return;
+    }
+    const float d = r * 2.0f;
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+void FillAndStrokeRounded(Gdiplus::Graphics& g, float x, float y, float w, float h, float r,
+                          wcw::Color fill, wcw::Color border, bool drawBorder = true) {
+    g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    const float inset = drawBorder ? 0.5f : 0.0f;
+    Gdiplus::GraphicsPath path;
+    AddInfoRoundedPath(path, x + inset, y + inset, w - inset * 2.0f, h - inset * 2.0f,
+                       (std::max)(0.0f, r - inset));
+    Gdiplus::SolidBrush brush(AppTheme::ToGdiPlus(fill));
+    g.FillPath(&brush, &path);
+    if (drawBorder) {
+        Gdiplus::Pen pen(AppTheme::ToGdiPlus(border), 1.0f);
+        pen.SetAlignment(Gdiplus::PenAlignmentCenter);
+        g.DrawPath(&pen, &path);
+    }
+}
+
+void DrawKeycapChip(HDC memDC, HFONT font, int& cursorX, int centerY, const wchar_t* label, bool accentStyle = false) {
+    HGDIOBJ oldFont = SelectObject(memDC, font);
+    SIZE sz = {};
+    GetTextExtentPoint32W(memDC, label, static_cast<int>(wcslen(label)), &sz);
+    const int chipW = (std::max)(24, static_cast<int>(sz.cx) + 14);
+    const int chipH = 22;
+    const int chipY = centerY - chipH / 2;
+
+    {
+        Gdiplus::Graphics g(memDC);
+        const wcw::Color fill = accentStyle ? AppTheme::BadgeBg : wcw::Color::FromRgb(0x2A, 0x2C, 0x36);
+        const wcw::Color border = accentStyle ? wcw::Color::FromRgb(0x3D, 0x4E, 0x6E) : wcw::Color::FromRgb(0x45, 0x48, 0x58);
+        FillAndStrokeRounded(g, static_cast<float>(cursorX), static_cast<float>(chipY),
+                             static_cast<float>(chipW), static_cast<float>(chipH), 5.0f, fill, border, true);
+    }
+
+    SetBkMode(memDC, TRANSPARENT);
+    SelectObject(memDC, font);
+    SetTextColor(memDC, AppTheme::ToColorRef(accentStyle ? AppTheme::BadgeText : AppTheme::TextPrimary));
+    RECT textRc = { cursorX, chipY, cursorX + chipW, chipY + chipH };
+    DrawTextW(memDC, label, -1, &textRc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    SelectObject(memDC, oldFont);
+    cursorX += chipW;
+}
+
+void DrawInlineSeparator(HDC memDC, HFONT font, int& cursorX, int centerY, const wchar_t* sep) {
+    HGDIOBJ oldFont = SelectObject(memDC, font);
+    SIZE sz = {};
+    GetTextExtentPoint32W(memDC, sep, static_cast<int>(wcslen(sep)), &sz);
+    const int w = sz.cx + 8;
+    SetBkMode(memDC, TRANSPARENT);
+    SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextMuted));
+    RECT rc = { cursorX, centerY - 10, cursorX + w, centerY + 10 };
+    DrawTextW(memDC, sep, -1, &rc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    SelectObject(memDC, oldFont);
+    cursorX += w;
+}
+
 } // namespace
 
 Application::Application() = default;
@@ -261,6 +348,7 @@ bool Application::Initialize(HINSTANCE hInstance) {
         MessageBox(nullptr, L"Не удалось создать главное окно", L"Ошибка", MB_OK | MB_ICONERROR);
         return false;
     }
+    EnableDarkTitleBar(m_hWnd);
     SetWindowTextW(m_hWnd, Application::WINDOW_TITLE);
 
     CreateControls();
@@ -985,6 +1073,7 @@ void Application::ShowAboutWindow() {
 }
 
 void Application::CreateOrActivateInfoWindow(InfoWindowKind kind, HWND& targetHandle, const wchar_t* title, const std::wstring& bodyText) {
+    UNREFERENCED_PARAMETER(bodyText);
     const wchar_t* effectiveTitle = (title && title[0] != L'\0') ? title : L"Справка";
 
     if (targetHandle && IsWindow(targetHandle)) {
@@ -994,30 +1083,28 @@ void Application::CreateOrActivateInfoWindow(InfoWindowKind kind, HWND& targetHa
         return;
     }
 
-    const int windowWidth = (kind == InfoWindowKind::Hotkeys) ? 660 : 520;
-    const int windowHeight = (kind == InfoWindowKind::Hotkeys) ? 380 : 300;
+    const int clientW = (kind == InfoWindowKind::Hotkeys) ? 596 : 472;
+    const int clientH = (kind == InfoWindowKind::Hotkeys) ? 464 : 316;
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    RECT adjustRc = { 0, 0, clientW, clientH };
+    AdjustWindowRectEx(&adjustRc, style, FALSE, WS_EX_DLGMODALFRAME);
+    const int windowWidth = adjustRc.right - adjustRc.left;
+    const int windowHeight = adjustRc.bottom - adjustRc.top;
 
     RECT parentRect = {};
     GetWindowRect(m_hWnd, &parentRect);
     int x = (std::max)(40L, parentRect.left + ((parentRect.right - parentRect.left) - windowWidth) / 2);
     int y = (std::max)(40L, parentRect.top + ((parentRect.bottom - parentRect.top) - windowHeight) / 2);
 
-    auto* state = new InfoWindowState{
-        this,
-        static_cast<int>(kind),
-        nullptr,
-        nullptr,
-        nullptr,
-        bodyText,
-        m_hFont,
-        nullptr
-    };
+    auto* state = new InfoWindowState{};
+    state->owner = this;
+    state->kind = static_cast<int>(kind);
 
     targetHandle = CreateWindowEx(
         WS_EX_DLGMODALFRAME,
         INFO_WINDOW_CLASS_NAME,
         effectiveTitle,
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        style,
         x, y, windowWidth, windowHeight,
         m_hWnd, nullptr, m_hInstance, state
     );
@@ -1028,6 +1115,7 @@ void Application::CreateOrActivateInfoWindow(InfoWindowKind kind, HWND& targetHa
         return;
     }
 
+    EnableDarkTitleBar(targetHandle);
     SetWindowTextW(targetHandle, effectiveTitle);
     ShowWindow(targetHandle, SW_SHOW);
     UpdateWindow(targetHandle);
@@ -1086,6 +1174,7 @@ int Application::ShowStyledMessageDialog(const wchar_t* title,
         return MessageBoxW(m_hWnd, bodyText.c_str(), title ? title : L"", fallbackType | MB_ICONINFORMATION);
     }
 
+    EnableDarkTitleBar(dialogWindow);
     EnableWindow(m_hWnd, FALSE);
     ShowWindow(dialogWindow, SW_SHOW);
     UpdateWindow(dialogWindow);
@@ -1324,6 +1413,292 @@ void Application::SetUpdateBusy(bool busy) {
 LRESULT CALLBACK Application::InfoWindowProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
     auto* state = reinterpret_cast<InfoWindowState*>(GetWindowLongPtr(hWnd, GWLP_USERDATA));
 
+    auto paintInfoWindow = [&](HDC targetDc) {
+        if (!state) return;
+        RECT clientRect = {};
+        GetClientRect(hWnd, &clientRect);
+        const int w = clientRect.right - clientRect.left;
+        const int h = clientRect.bottom - clientRect.top;
+        if (w <= 0 || h <= 0) return;
+
+        HDC memDC = CreateCompatibleDC(targetDc);
+        HBITMAP bmp = CreateCompatibleBitmap(targetDc, w, h);
+        HGDIOBJ oldBmp = SelectObject(memDC, bmp);
+
+        UiRenderer::DrawBackground(memDC, clientRect);
+        RECT cardRect = { 12, 12, w - 12, h - 12 };
+        UiRenderer::DrawCard(memDC, cardRect);
+
+        const InfoWindowKind infoKind = static_cast<InfoWindowKind>(state->kind);
+        SetBkMode(memDC, TRANSPARENT);
+        HGDIOBJ oldFont = SelectObject(memDC, state->bodyFont);
+
+        if (infoKind == InfoWindowKind::About) {
+            // Header: app icon inside rounded dark-accent tile + title + version badge + subtitle
+            const int iconBoxX = 32;
+            const int iconBoxY = 30;
+            const int iconBoxSize = 52;
+
+            {
+                Gdiplus::Graphics g(memDC);
+                FillAndStrokeRounded(g, static_cast<float>(iconBoxX), static_cast<float>(iconBoxY),
+                                     static_cast<float>(iconBoxSize), static_cast<float>(iconBoxSize), 12.0f,
+                                     wcw::Color::FromRgb(0x23, 0x31, 0x4A),
+                                     wcw::Color::FromRgb(0x3B, 0x5A, 0x8C), true);
+            }
+
+            if (state->appIcon) {
+                DrawIconEx(memDC, iconBoxX + 10, iconBoxY + 10, state->appIcon, 32, 32, 0, nullptr, DI_NORMAL);
+            }
+
+            const int textX = iconBoxX + iconBoxSize + 16;
+            SelectObject(memDC, state->headingFont);
+            const std::wstring appTitle = L"FileRenamer";
+            SIZE titleSz = {};
+            GetTextExtentPoint32W(memDC, appTitle.c_str(), static_cast<int>(appTitle.size()), &titleSz);
+            SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextPrimary));
+            RECT titleRc = { textX, iconBoxY + 2, w - 32, iconBoxY + 28 };
+            DrawTextW(memDC, appTitle.c_str(), -1, &titleRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+
+            // Version pill next to title
+            const std::wstring verBadge = std::wstring(L"v") + APP_VERSION;
+            SelectObject(memDC, state->keyFont);
+            SIZE verSz = {};
+            GetTextExtentPoint32W(memDC, verBadge.c_str(), static_cast<int>(verBadge.size()), &verSz);
+            const int badgeX = textX + titleSz.cx + 10;
+            const int badgeY = iconBoxY + 6;
+            const int badgeW = verSz.cx + 14;
+            const int badgeH = 20;
+            {
+                Gdiplus::Graphics g(memDC);
+                FillAndStrokeRounded(g, static_cast<float>(badgeX), static_cast<float>(badgeY),
+                                     static_cast<float>(badgeW), static_cast<float>(badgeH), 5.0f,
+                                     AppTheme::BadgeBg, wcw::Color::FromRgb(0x3D, 0x4E, 0x6E), true);
+            }
+            SetBkMode(memDC, TRANSPARENT);
+            SelectObject(memDC, state->keyFont);
+            SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::BadgeText));
+            RECT badgeRc = { badgeX, badgeY, badgeX + badgeW, badgeY + badgeH };
+            DrawTextW(memDC, verBadge.c_str(), -1, &badgeRc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+
+            SelectObject(memDC, state->smallFont);
+            SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextMuted));
+            RECT subRc = { textX, iconBoxY + 29, w - 32, iconBoxY + 50 };
+            DrawTextW(memDC, L"Массовое переименование файлов и папок", -1, &subRc,
+                      DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+            // Inset info card
+            const int boxX = 32;
+            const int boxY = 100;
+            const int boxW = w - 64;
+            const int rowH = 32;
+            const int boxH = rowH * 4 + 4;
+
+            {
+                Gdiplus::Graphics g(memDC);
+                FillAndStrokeRounded(g, static_cast<float>(boxX), static_cast<float>(boxY),
+                                     static_cast<float>(boxW), static_cast<float>(boxH), 8.0f,
+                                     AppTheme::InputBg, AppTheme::RowHairline, true);
+            }
+
+            struct AboutRow { const wchar_t* label; const wchar_t* value; bool isLink; };
+            const AboutRow rows[4] = {
+                { L"Автор",        L"laynholt",                       false },
+                { L"Стек",         L"C++20 · WinAPI · WCW",           false },
+                { L"Обновления",   L"GitHub Releases · SHA-256",      false },
+                { L"Репозиторий",  kRepoDisplayText,                  true  }
+            };
+
+            HPEN rowPen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::RowHairline));
+            for (int i = 0; i < 4; ++i) {
+                const int ry = boxY + 2 + i * rowH;
+                if (i > 0) {
+                    HGDIOBJ oldPen = SelectObject(memDC, rowPen);
+                    MoveToEx(memDC, boxX + 14, ry, nullptr);
+                    LineTo(memDC, boxX + boxW - 14, ry);
+                    SelectObject(memDC, oldPen);
+                }
+
+                SelectObject(memDC, state->bodyFont);
+                SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextMuted));
+                RECT labelRc = { boxX + 14, ry, boxX + 132, ry + rowH };
+                DrawTextW(memDC, rows[i].label, -1, &labelRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+
+                if (rows[i].isLink) {
+                    SIZE linkSz = {};
+                    GetTextExtentPoint32W(memDC, rows[i].value, static_cast<int>(wcslen(rows[i].value)), &linkSz);
+                    const int linkRight = boxX + boxW - 14;
+                    const int linkLeft = (std::max)(boxX + 136, linkRight - static_cast<int>(linkSz.cx));
+                    state->linkRect = { linkLeft, ry + 4, linkRight, ry + rowH - 4 };
+
+                    SetTextColor(memDC, AppTheme::ToColorRef(state->linkHovered ? AppTheme::AccentHover : AppTheme::Accent));
+                    RECT valRc = { linkLeft, ry, linkRight, ry + rowH };
+                    DrawTextW(memDC, rows[i].value, -1, &valRc, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+                    if (state->linkHovered) {
+                        HPEN underPen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::AccentHover));
+                        HGDIOBJ oldPen = SelectObject(memDC, underPen);
+                        MoveToEx(memDC, linkLeft, ry + rowH - 7, nullptr);
+                        LineTo(memDC, linkRight, ry + rowH - 7);
+                        SelectObject(memDC, oldPen);
+                        DeleteObject(underPen);
+                    }
+                } else {
+                    SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextPrimary));
+                    RECT valRc = { boxX + 136, ry, boxX + boxW - 14, ry + rowH };
+                    DrawTextW(memDC, rows[i].value, -1, &valRc, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+                }
+            }
+            DeleteObject(rowPen);
+        } else {
+            // Hotkeys window
+            const int iconX = 32;
+            const int iconY = 28;
+            const int iconSize = 38;
+            {
+                Gdiplus::Graphics g(memDC);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+                g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+                Gdiplus::SolidBrush badgeBg(AppTheme::ToGdiPlus(AppTheme::Accent, 34));
+                g.FillEllipse(&badgeBg, iconX, iconY, iconSize, iconSize);
+
+                // Minimalist keyboard outline glyph
+                Gdiplus::Pen kbPen(AppTheme::ToGdiPlus(AppTheme::Accent, 240), 1.6f);
+                Gdiplus::GraphicsPath kbPath;
+                AddInfoRoundedPath(kbPath, static_cast<float>(iconX + 9), static_cast<float>(iconY + 12), 20.0f, 14.0f, 3.0f);
+                g.DrawPath(&kbPen, &kbPath);
+                Gdiplus::SolidBrush keyDot(AppTheme::ToGdiPlus(AppTheme::Accent, 235));
+                for (int k = 0; k < 4; ++k) {
+                    g.FillRectangle(&keyDot, static_cast<float>(iconX + 12 + k * 4), static_cast<float>(iconY + 16), 2.2f, 2.2f);
+                }
+                g.FillRectangle(&keyDot, static_cast<float>(iconX + 14), static_cast<float>(iconY + 21), 10.0f, 2.0f);
+            }
+
+            const int headTextX = iconX + iconSize + 14;
+            SelectObject(memDC, state->headingFont);
+            SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextPrimary));
+            RECT hTitleRc = { headTextX, iconY, w - 32, iconY + 22 };
+            DrawTextW(memDC, L"Горячие клавиши", -1, &hTitleRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+
+            SelectObject(memDC, state->smallFont);
+            SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextMuted));
+            RECT hSubRc = { headTextX, iconY + 22, w - 32, iconY + 40 };
+            DrawTextW(memDC, L"Быстрая навигация, подсказки и шаблоны замены", -1, &hSubRc,
+                      DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+
+            // Section 1: Navigation & Actions
+            SelectObject(memDC, state->sectionFont);
+            SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextMuted));
+            RECT sec1Rc = { 34, 78, w - 34, 94 };
+            DrawTextW(memDC, L"НАВИГАЦИЯ И ДЕЙСТВИЯ", -1, &sec1Rc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+
+            const int cardX = 32;
+            const int cardW = w - 64;
+            const int sec1Y = 98;
+            const int rowH = 32;
+            const int sec1H = rowH * 6 + 4;
+            {
+                Gdiplus::Graphics g(memDC);
+                FillAndStrokeRounded(g, static_cast<float>(cardX), static_cast<float>(sec1Y),
+                                     static_cast<float>(cardW), static_cast<float>(sec1H), 8.0f,
+                                     AppTheme::InputBg, AppTheme::RowHairline, true);
+            }
+
+            const int descX = cardX + 212;
+            HPEN rowPen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::RowHairline));
+
+            struct HotkeyRow {
+                std::vector<std::pair<const wchar_t*, const wchar_t*>> chips; // {label, trailingSep}
+                const wchar_t* desc;
+            };
+            const HotkeyRow navRows[6] = {
+                { {{L"Ctrl", L"+"}, {L"Space", nullptr}},                      L"Подсказки для поля «Паттерн» или «Замена»" },
+                { {{L"↑", L"/"}, {L"↓", L" "}, {L"Enter", nullptr}},           L"Выбрать и применить подсказку из списка" },
+                { {{L"Tab", nullptr}},                                         L"Открыть выбор папки (Обзор...)" },
+                { {{L"Enter", nullptr}},                                       L"Запустить переименование" },
+                { {{L"↓", L"/"}, {L"↑", nullptr}},                             L"Переход между полями «Паттерн» и «Замена»" },
+                { {{L"Ctrl", L"+"}, {L"C", L"·"}, {L"Esc", nullptr}},          L"Копировать имя в таблице · снять фокус" }
+            };
+
+            for (int i = 0; i < 6; ++i) {
+                const int ry = sec1Y + 2 + i * rowH;
+                if (i > 0) {
+                    HGDIOBJ oldPen = SelectObject(memDC, rowPen);
+                    MoveToEx(memDC, cardX + 12, ry, nullptr);
+                    LineTo(memDC, cardX + cardW - 12, ry);
+                    SelectObject(memDC, oldPen);
+                }
+                int cx = cardX + 12;
+                const int cy = ry + rowH / 2;
+                for (const auto& chip : navRows[i].chips) {
+                    DrawKeycapChip(memDC, state->keyFont, cx, cy, chip.first, false);
+                    if (chip.second) {
+                        if (chip.second[0] == L' ') cx += 6;
+                        else DrawInlineSeparator(memDC, state->smallFont, cx, cy, chip.second);
+                    }
+                }
+                SelectObject(memDC, state->bodyFont);
+                SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextPrimary));
+                RECT dRc = { descX, ry, cardX + cardW - 12, ry + rowH };
+                DrawTextW(memDC, navRows[i].desc, -1, &dRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+
+            // Section 2: Replacement tokens
+            const int sec2LabelY = sec1Y + sec1H + 14;
+            SelectObject(memDC, state->sectionFont);
+            SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextMuted));
+            RECT sec2Rc = { 34, sec2LabelY, w - 34, sec2LabelY + 16 };
+            DrawTextW(memDC, L"ШАБЛОНЫ ЗАМЕНЫ", -1, &sec2Rc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+
+            const int sec2Y = sec2LabelY + 20;
+            const int sec2H = rowH * 2 + 4;
+            {
+                Gdiplus::Graphics g(memDC);
+                FillAndStrokeRounded(g, static_cast<float>(cardX), static_cast<float>(sec2Y),
+                                     static_cast<float>(cardW), static_cast<float>(sec2H), 8.0f,
+                                     AppTheme::InputBg, AppTheme::RowHairline, true);
+            }
+
+            const HotkeyRow tplRows[2] = {
+                { {{L"{n}", L" "}, {L"{n:02}", nullptr}},                      L"Счётчик с 1 (1, 2… или 01, 02…)" },
+                { {{L"$1", L" "}, {L"<текст", L" "}, {L">текст", nullptr}},    L"Группа regex · префикс / суффикс без паттерна" }
+            };
+
+            for (int i = 0; i < 2; ++i) {
+                const int ry = sec2Y + 2 + i * rowH;
+                if (i > 0) {
+                    HGDIOBJ oldPen = SelectObject(memDC, rowPen);
+                    MoveToEx(memDC, cardX + 12, ry, nullptr);
+                    LineTo(memDC, cardX + cardW - 12, ry);
+                    SelectObject(memDC, oldPen);
+                }
+                int cx = cardX + 12;
+                const int cy = ry + rowH / 2;
+                for (const auto& chip : tplRows[i].chips) {
+                    DrawKeycapChip(memDC, state->keyFont, cx, cy, chip.first, true);
+                    if (chip.second) cx += 6;
+                }
+                SelectObject(memDC, state->bodyFont);
+                SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextPrimary));
+                RECT dRc = { descX, ry, cardX + cardW - 12, ry + rowH };
+                DrawTextW(memDC, tplRows[i].desc, -1, &dRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+            DeleteObject(rowPen);
+
+            // Bottom left hint
+            SelectObject(memDC, state->smallFont);
+            SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextMuted));
+            RECT hintRc = { 34, h - 60, w - 160, h - 26 };
+            DrawTextW(memDC, L"Esc — закрыть окно", -1, &hintRc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+        }
+
+        SelectObject(memDC, oldFont);
+        BitBlt(targetDc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+        SelectObject(memDC, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(memDC);
+    };
+
     switch (message) {
     case WM_NCCREATE:
         SetWindowLongPtr(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCT*>(lParam)->lpCreateParams));
@@ -1331,18 +1706,26 @@ LRESULT CALLBACK Application::InfoWindowProc(HWND hWnd, UINT message, WPARAM wPa
 
     case WM_CREATE:
         if (state) {
-            state->editBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::CardBg));
             const InfoWindowKind infoKind = static_cast<InfoWindowKind>(state->kind);
+            state->headingFont = CreateFontW(-19, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            state->sectionFont = CreateFontW(-11, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            state->bodyFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            state->smallFont = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            state->keyFont = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                DEFAULT_PITCH | FF_MODERN, L"Consolas");
 
-            state->textControl = CreateWindowExW(
-                0, L"EDIT", state->text.c_str(),
-                WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_WANTRETURN | ES_READONLY,
-                12, 12, 100, 100,
-                hWnd, reinterpret_cast<HMENU>(ID_INFO_TEXT), GetModuleHandle(nullptr), nullptr
-            );
-            SetWindowSubclass(state->textControl, TextEditSubclassProc, TEXT_CONTEXT_SUBCLASS_ID, reinterpret_cast<DWORD_PTR>(state->owner));
-            if (state->font) {
-                SendMessageW(state->textControl, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), FALSE);
+            if (infoKind == InfoWindowKind::About && state->owner) {
+                state->appIcon = static_cast<HICON>(LoadImageW(
+                    state->owner->m_hInstance, MAKEINTRESOURCEW(IDI_MAIN_ICON), IMAGE_ICON, 32, 32, 0));
             }
 
             wcw::ButtonOptions closeOpts;
@@ -1351,6 +1734,7 @@ LRESULT CALLBACK Application::InfoWindowProc(HWND hWnd, UINT message, WPARAM wPa
             closeOpts.style = WS_VISIBLE;
             closeOpts.text = L"Закрыть";
             closeOpts.isDefault = true;
+            closeOpts.isCancel = true;
             closeOpts.appearance = AppTheme::AccentButtonOnCard();
             state->closeButton = wcw::CreateButton(closeOpts);
 
@@ -1362,7 +1746,7 @@ LRESULT CALLBACK Application::InfoWindowProc(HWND hWnd, UINT message, WPARAM wPa
                 updOpts.text = L"Проверить обновления";
                 updOpts.appearance = AppTheme::SecondaryButtonOnCard();
                 state->checkUpdatesButton = wcw::CreateButton(updOpts);
-                if (state->checkUpdatesButton) {
+                if (state->checkUpdatesButton && state->owner) {
                     EnableWindow(state->checkUpdatesButton, !state->owner->m_updateBusy);
                 }
             }
@@ -1373,15 +1757,17 @@ LRESULT CALLBACK Application::InfoWindowProc(HWND hWnd, UINT message, WPARAM wPa
         if (state) {
             const int width = LOWORD(lParam);
             const int height = HIWORD(lParam);
-            const int margin = 22;
-            const int buttonWidth = 120;
-            const int buttonHeight = 32;
-            const int checkUpdatesWidth = 210;
+            const int sideMargin = 32;
+            const int bottomMargin = 28;
+            const int buttonWidth = 114;
+            const int buttonHeight = 34;
+            const int checkUpdatesWidth = 196;
 
-            MoveWindow(state->textControl, margin, margin, width - (margin * 2), height - (margin * 3) - buttonHeight, TRUE);
-            MoveWindow(state->closeButton, width - margin - buttonWidth, height - margin - buttonHeight, buttonWidth, buttonHeight, TRUE);
+            MoveWindow(state->closeButton, width - sideMargin - buttonWidth, height - bottomMargin - buttonHeight,
+                       buttonWidth, buttonHeight, TRUE);
             if (state->checkUpdatesButton) {
-                MoveWindow(state->checkUpdatesButton, margin, height - margin - buttonHeight, checkUpdatesWidth, buttonHeight, TRUE);
+                MoveWindow(state->checkUpdatesButton, sideMargin, height - bottomMargin - buttonHeight,
+                           checkUpdatesWidth, buttonHeight, TRUE);
             }
         }
         return 0;
@@ -1393,34 +1779,66 @@ LRESULT CALLBACK Application::InfoWindowProc(HWND hWnd, UINT message, WPARAM wPa
         {
             PAINTSTRUCT ps = {};
             HDC hdc = BeginPaint(hWnd, &ps);
-            RECT clientRect = {};
-            GetClientRect(hWnd, &clientRect);
-            UiRenderer::DrawBackground(hdc, clientRect);
-            RECT cardRect = { 10, 10, clientRect.right - 10, clientRect.bottom - 10 };
-            UiRenderer::DrawCard(hdc, cardRect);
+            paintInfoWindow(hdc);
             EndPaint(hWnd, &ps);
         }
         return 0;
 
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLOREDIT:
-        if (state && state->editBrush) {
-            HDC hdcControl = reinterpret_cast<HDC>(wParam);
-            SetTextColor(hdcControl, AppTheme::ToColorRef(AppTheme::TextPrimary));
-            SetBkColor(hdcControl, AppTheme::ToColorRef(AppTheme::CardBg));
-            return reinterpret_cast<INT_PTR>(state->editBrush);
+    case WM_PRINTCLIENT:
+        paintInfoWindow(reinterpret_cast<HDC>(wParam));
+        return 0;
+
+    case WM_MOUSEMOVE:
+        if (state && static_cast<InfoWindowKind>(state->kind) == InfoWindowKind::About) {
+            if (!state->trackingMouse) {
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hWnd, 0 };
+                TrackMouseEvent(&tme);
+                state->trackingMouse = true;
+            }
+            const POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            const bool hovered = PtInRect(&state->linkRect, pt) != FALSE;
+            if (hovered != state->linkHovered) {
+                state->linkHovered = hovered;
+                InvalidateRect(hWnd, &state->linkRect, FALSE);
+            }
+        }
+        return 0;
+
+    case WM_MOUSELEAVE:
+        if (state) {
+            state->trackingMouse = false;
+            if (state->linkHovered) {
+                state->linkHovered = false;
+                InvalidateRect(hWnd, &state->linkRect, FALSE);
+            }
+        }
+        return 0;
+
+    case WM_SETCURSOR:
+        if (state && state->linkHovered && LOWORD(lParam) == HTCLIENT) {
+            SetCursor(LoadCursor(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+
+    case WM_LBUTTONUP:
+        if (state && static_cast<InfoWindowKind>(state->kind) == InfoWindowKind::About) {
+            const POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            if (PtInRect(&state->linkRect, pt)) {
+                ShellExecuteW(hWnd, L"open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
+                return 0;
+            }
+        }
+        break;
+
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE || wParam == VK_RETURN) {
+            DestroyWindow(hWnd);
+            return 0;
         }
         break;
 
     case WM_COMMAND:
-        if (LOWORD(wParam) == ID_MENU_CONTEXT_COPY && g_activeContextEdit) {
-            CopyEditSelectionToClipboard(g_activeContextEdit);
-            return 0;
-        }
-        if (LOWORD(wParam) == ID_MENU_CONTEXT_SELECT_ALL && g_activeContextEdit) {
-            SendMessageW(g_activeContextEdit, EM_SETSEL, 0, -1);
-            return 0;
-        }
         if (LOWORD(wParam) == ID_INFO_CHECK_UPDATES && state && state->owner) {
             state->owner->CheckForUpdates();
             return 0;
@@ -1437,10 +1855,12 @@ LRESULT CALLBACK Application::InfoWindowProc(HWND hWnd, UINT message, WPARAM wPa
 
     case WM_NCDESTROY:
         if (state) {
-            if (state->editBrush) {
-                DeleteObject(state->editBrush);
-                state->editBrush = nullptr;
-            }
+            if (state->headingFont) DeleteObject(state->headingFont);
+            if (state->sectionFont) DeleteObject(state->sectionFont);
+            if (state->bodyFont) DeleteObject(state->bodyFont);
+            if (state->smallFont) DeleteObject(state->smallFont);
+            if (state->keyFont) DeleteObject(state->keyFont);
+            if (state->appIcon) DestroyIcon(state->appIcon);
             if (state->owner) {
                 state->owner->OnInfoWindowClosed(static_cast<InfoWindowKind>(state->kind));
             }

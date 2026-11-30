@@ -2,6 +2,7 @@
 
 #include "AppTheme.h"
 
+#include <dwmapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
 
@@ -53,6 +54,15 @@ void ToastNotification::EnsureCreated(HWND owner, HINSTANCE hInstance) {
         hInstance,
         this
     );
+    if (m_hwnd) {
+        const DWM_WINDOW_CORNER_PREFERENCE cornerPref = DWMWCP_ROUND;
+        m_dwmRounded = SUCCEEDED(DwmSetWindowAttribute(
+            m_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref)));
+        if (m_dwmRounded) {
+            const COLORREF borderColor = RGB(0x3D, 0x42, 0x54);
+            DwmSetWindowAttribute(m_hwnd, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
+        }
+    }
 }
 
 void ToastNotification::ComputeSize() {
@@ -85,9 +95,11 @@ void ToastNotification::ComputeSize() {
     m_width = std::clamp(textMaxW + 76, 260, maxOwnerW);
     m_height = m_subtitle.empty() ? 48 : 62;
 
-    HRGN rgn = CreateRoundRectRgn(0, 0, m_width + 1, m_height + 1, 14, 14);
-    if (rgn && !SetWindowRgn(m_hwnd, rgn, TRUE)) {
-        DeleteObject(rgn);
+    if (!m_dwmRounded) {
+        HRGN rgn = CreateRoundRectRgn(0, 0, m_width + 1, m_height + 1, 14, 14);
+        if (rgn && !SetWindowRgn(m_hwnd, rgn, TRUE)) {
+            DeleteObject(rgn);
+        }
     }
 }
 
@@ -221,21 +233,24 @@ void ToastNotification::Paint(HDC hdc) {
         DeleteObject(progBrush);
     }
 
-    // Isolated GDI+ scope for crisp rounded border + circular status icon.
+    // Isolated GDI+ scope for crisp circular status icon (+ fallback border on Win10).
     {
         Gdiplus::Graphics g(memDC);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-        Gdiplus::GraphicsPath borderPath;
-        const float r = 7.0f;
-        const float d = r * 2.0f;
-        borderPath.AddArc(0.5f, 0.5f, d, d, 180.0f, 90.0f);
-        borderPath.AddArc(static_cast<float>(width) - d - 0.5f, 0.5f, d, d, 270.0f, 90.0f);
-        borderPath.AddArc(static_cast<float>(width) - d - 0.5f, static_cast<float>(height) - d - 0.5f, d, d, 0.0f, 90.0f);
-        borderPath.AddArc(0.5f, static_cast<float>(height) - d - 0.5f, d, d, 90.0f, 90.0f);
-        borderPath.CloseFigure();
-        Gdiplus::Pen borderPen(AppTheme::ToGdiPlus(toastBorder), 1.0f);
-        g.DrawPath(&borderPen, &borderPath);
+        if (!m_dwmRounded) {
+            Gdiplus::GraphicsPath borderPath;
+            const float r = 7.0f;
+            const float d = r * 2.0f;
+            borderPath.AddArc(0.5f, 0.5f, d, d, 180.0f, 90.0f);
+            borderPath.AddArc(static_cast<float>(width) - d - 0.5f, 0.5f, d, d, 270.0f, 90.0f);
+            borderPath.AddArc(static_cast<float>(width) - d - 0.5f, static_cast<float>(height) - d - 0.5f, d, d, 0.0f, 90.0f);
+            borderPath.AddArc(0.5f, static_cast<float>(height) - d - 0.5f, d, d, 90.0f, 90.0f);
+            borderPath.CloseFigure();
+            Gdiplus::Pen borderPen(AppTheme::ToGdiPlus(toastBorder), 1.0f);
+            g.DrawPath(&borderPen, &borderPath);
+        }
 
         const float cx = 24.0f;
         const float cy = static_cast<float>(height - 2) * 0.5f;

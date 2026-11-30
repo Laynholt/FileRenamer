@@ -64,6 +64,7 @@ private:
 
     int m_width = 340;
     int m_height = 64;
+    bool m_dwmRounded = false;
 
     static constexpr UINT_PTR ANIM_TIMER_ID = 4101;
     static constexpr UINT ANIM_TICK_MS = 16;

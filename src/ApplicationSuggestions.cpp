@@ -3,6 +3,7 @@
 #include "AppTheme.h"
 
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <windowsx.h>
@@ -72,16 +73,65 @@ int SuggestionItemHeightPx(HWND hwnd) {
 }
 
 void DrawRoundedPill(Gdiplus::Graphics& g, float x, float y, float w, float h, float r, wcw::Color fill) {
+    if (w <= 0.0f || h <= 0.0f) return;
+    g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
     Gdiplus::GraphicsPath path;
-    const float d = r * 2.0f;
-    path.AddArc(x, y, d, d, 180.0f, 90.0f);
-    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
-    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
-    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
-    path.CloseFigure();
+    r = (std::min)(r, (std::min)(w, h) * 0.5f);
+    if (r <= 0.0f) {
+        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+    } else {
+        const float d = r * 2.0f;
+        path.AddArc(x, y, d, d, 180.0f, 90.0f);
+        path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+        path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+        path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+        path.CloseFigure();
+    }
     Gdiplus::SolidBrush brush(AppTheme::ToGdiPlus(fill));
     g.FillPath(&brush, &path);
 }
+
+void PaintSuggestionWindowSurface(HWND window, HDC hdc, bool dwmRounded) {
+    RECT rc = {};
+    GetClientRect(window, &rc);
+    const int width = rc.right - rc.left;
+    const int height = rc.bottom - rc.top;
+    if (width <= 0 || height <= 0) return;
+
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, width, height);
+    HGDIOBJ oldBmp = SelectObject(memDC, bmp);
+
+    HBRUSH bgBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::CardBg));
+    FillRect(memDC, &rc, bgBrush);
+    DeleteObject(bgBrush);
+
+    {
+        Gdiplus::Graphics g(memDC);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        DrawRoundedPill(g, 8.0f, 208.0f, static_cast<float>(width - 16),
+                        static_cast<float>(height - 216), 6.0f, AppTheme::InputBg);
+
+        Gdiplus::Pen dividerPen(AppTheme::ToGdiPlus(AppTheme::RowHairline), 1.0f);
+        g.DrawLine(&dividerPen, 10.0f, 204.5f, static_cast<float>(width - 10), 204.5f);
+
+        if (!dwmRounded) {
+            Gdiplus::Pen borderPen(AppTheme::ToGdiPlus(AppTheme::InputBorder), 1.0f);
+            borderPen.SetAlignment(Gdiplus::PenAlignmentCenter);
+            g.DrawRectangle(&borderPen, 0.5f, 0.5f, static_cast<float>(width - 1), static_cast<float>(height - 1));
+        }
+    }
+
+    BitBlt(hdc, 0, 0, width, height, memDC, 0, 0, SRCCOPY);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(memDC);
+}
+
+bool g_suggestionDwmRounded = false;
 } // namespace
 
 void Application::ScheduleSuggestions() {
@@ -186,6 +236,14 @@ void Application::ShowSuggestions(HWND target, bool explicitTrigger) {
             SUGGESTION_CLASS, L"Подсказки переименования", WS_POPUP | WS_CLIPCHILDREN,
             0, 0, 0, 0, m_hWnd, nullptr, m_hInstance, this);
         if (!m_hSuggestionWindow) return;
+
+        const DWM_WINDOW_CORNER_PREFERENCE cornerPref = DWMWCP_ROUND;
+        g_suggestionDwmRounded = SUCCEEDED(DwmSetWindowAttribute(
+            m_hSuggestionWindow, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref)));
+        if (g_suggestionDwmRounded) {
+            const COLORREF borderColor = AppTheme::ToColorRef(AppTheme::InputBorder);
+            DwmSetWindowAttribute(m_hSuggestionWindow, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
+        }
 
         auto createScroll = [&](int id, wcw::Color bg) {
             wcw::ScrollViewOptions options;
@@ -427,50 +485,13 @@ LRESULT CALLBACK Application::SuggestionWindowProc(HWND window, UINT message, WP
         {
             PAINTSTRUCT ps = {};
             HDC hdc = BeginPaint(window, &ps);
-            RECT rc = {};
-            GetClientRect(window, &rc);
-            HBRUSH bgBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::CardBg));
-            FillRect(hdc, &rc, bgBrush);
-            DeleteObject(bgBrush);
-            RECT detailsBg = { 8, 208, rc.right - 8, rc.bottom - 8 };
-            HBRUSH detBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::InputBg));
-            FillRect(hdc, &detailsBg, detBrush);
-            DeleteObject(detBrush);
-            HPEN borderPen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::InputBorder));
-            HGDIOBJ oldPen = SelectObject(hdc, borderPen);
-            HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            Rectangle(hdc, 0, 0, rc.right, rc.bottom);
-            MoveToEx(hdc, 10, 206, nullptr);
-            LineTo(hdc, rc.right - 10, 206);
-            SelectObject(hdc, oldBrush);
-            SelectObject(hdc, oldPen);
-            DeleteObject(borderPen);
+            PaintSuggestionWindowSurface(window, hdc, g_suggestionDwmRounded);
             EndPaint(window, &ps);
             return 0;
         }
     case WM_PRINTCLIENT:
-        {
-            HDC hdc = reinterpret_cast<HDC>(wParam);
-            RECT rc = {};
-            GetClientRect(window, &rc);
-            HBRUSH bgBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::CardBg));
-            FillRect(hdc, &rc, bgBrush);
-            DeleteObject(bgBrush);
-            RECT detailsBg = { 8, 208, rc.right - 8, rc.bottom - 8 };
-            HBRUSH detBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::InputBg));
-            FillRect(hdc, &detailsBg, detBrush);
-            DeleteObject(detBrush);
-            HPEN borderPen = CreatePen(PS_SOLID, 1, AppTheme::ToColorRef(AppTheme::InputBorder));
-            HGDIOBJ oldPen = SelectObject(hdc, borderPen);
-            HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            Rectangle(hdc, 0, 0, rc.right, rc.bottom);
-            MoveToEx(hdc, 10, 206, nullptr);
-            LineTo(hdc, rc.right - 10, 206);
-            SelectObject(hdc, oldBrush);
-            SelectObject(hdc, oldPen);
-            DeleteObject(borderPen);
-            return 0;
-        }
+        PaintSuggestionWindowSurface(window, reinterpret_cast<HDC>(wParam), g_suggestionDwmRounded);
+        return 0;
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC:
         {
@@ -581,29 +602,10 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
                 for (int row = firstRow; row <= lastRow; ++row) {
                     const auto& s = app->m_suggestions[static_cast<size_t>(row)];
                     const int y = oy + row * itemH;
-                    RECT rowRc = { ox, y, ox + width, y + itemH };
+                    const bool isSelected = (row == app->m_selectedSuggestion);
+                    const bool isHovered = (row == app->m_hoveredSuggestion);
 
-                    wcw::Color bg = AppTheme::CardBg;
-                    if (row == app->m_hoveredSuggestion) bg = AppTheme::RowHover;
-                    if (row == app->m_selectedSuggestion) bg = AppTheme::RowSelected;
-
-                    HBRUSH rowBrush = CreateSolidBrush(AppTheme::ToColorRef(bg));
-                    FillRect(memDC, &rowRc, rowBrush);
-                    DeleteObject(rowBrush);
-
-                    if (row == app->m_selectedSuggestion) {
-                        RECT barRc = { ox, y + 4, ox + 3, y + itemH - 4 };
-                        HBRUSH barBrush = CreateSolidBrush(AppTheme::ToColorRef(AppTheme::Accent));
-                        FillRect(memDC, &barRc, barBrush);
-                        DeleteObject(barBrush);
-                    }
-
-                    HGDIOBJ oldPen = SelectObject(memDC, hairlinePen);
-                    MoveToEx(memDC, ox + 8, y + itemH - 1, nullptr);
-                    LineTo(memDC, ox + width - 8, y + itemH - 1);
-                    SelectObject(memDC, oldPen);
-
-                    // Measure badge before entering isolated GDI+ pill block.
+                    // Measure badge before entering isolated GDI+ scope.
                     const std::wstring badge = patterns
                         ? (std::to_wstring(s.matchCount) + L" из " + std::to_wstring(s.totalCount))
                         : (s.replaceWholeField ? L"Шаблон" : s.replacement);
@@ -613,15 +615,39 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
                     GetTextExtentPoint32W(memDC, badge.c_str(), static_cast<int>(badge.size()), &badgeSize);
                     const int pillW = badgeSize.cx + 16;
                     const int pillH = 20;
-                    const int pillX = ox + width - 10 - pillW;
-                    const int pillY = y + 5;
+                    const int pillX = ox + width - 12 - pillW;
+                    const int pillY = y + 6;
 
                     {
                         Gdiplus::Graphics g(memDC);
-                        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+                        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+                        if (isSelected || isHovered) {
+                            const wcw::Color rowBg = isSelected ? AppTheme::RowSelected : AppTheme::RowHover;
+                            DrawRoundedPill(g, static_cast<float>(ox + 4), static_cast<float>(y + 2),
+                                            static_cast<float>(width - 8), static_cast<float>(itemH - 4),
+                                            6.0f, rowBg);
+                        }
+
+                        if (isSelected) {
+                            DrawRoundedPill(g, static_cast<float>(ox + 8), static_cast<float>(y + 9),
+                                            3.0f, static_cast<float>(itemH - 18), 1.5f, AppTheme::Accent);
+                        }
+
                         DrawRoundedPill(g, static_cast<float>(pillX), static_cast<float>(pillY),
                                         static_cast<float>(pillW), static_cast<float>(pillH), 5.0f,
                                         s.replaceWholeField ? wcw::Color::FromRgb(0x23, 0x3D, 0x34) : AppTheme::BadgeBg);
+                    }
+
+                    // Draw subtle divider only between two plain (non-highlighted) rows.
+                    const bool nextHighlighted = (row + 1 == app->m_selectedSuggestion) ||
+                                                 (row + 1 == app->m_hoveredSuggestion);
+                    if (row + 1 < count && !isSelected && !isHovered && !nextHighlighted) {
+                        HGDIOBJ oldPen = SelectObject(memDC, hairlinePen);
+                        MoveToEx(memDC, ox + 12, y + itemH - 1, nullptr);
+                        LineTo(memDC, ox + width - 12, y + itemH - 1);
+                        SelectObject(memDC, oldPen);
                     }
 
                     SetBkMode(memDC, TRANSPARENT);
@@ -631,9 +657,10 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
                     DrawTextW(memDC, badge.c_str(), -1, &badgeRc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
 
                     // Line 1: title
+                    const int textLeft = ox + 18;
                     SelectObject(memDC, app->m_hBoldFont);
                     SetTextColor(memDC, AppTheme::ToColorRef(AppTheme::TextPrimary));
-                    RECT titleRc = { ox + 12, y + 4, (std::max)(ox + 24, pillX - 10), y + 24 };
+                    RECT titleRc = { textLeft, y + 4, (std::max)(textLeft + 24, pillX - 10), y + 24 };
                     DrawTextW(memDC, s.title.c_str(), -1, &titleRc,
                               DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
 
@@ -643,7 +670,7 @@ LRESULT CALLBACK Application::SuggestionListProc(HWND window, UINT message, WPAR
                     const std::wstring subtitle = !s.exampleBefore.empty()
                         ? (s.exampleBefore + L"  →  " + s.exampleAfter)
                         : s.description;
-                    RECT subRc = { ox + 12, y + 24, ox + width - 12, y + itemH - 3 };
+                    RECT subRc = { textLeft, y + 24, ox + width - 14, y + itemH - 4 };
                     DrawTextW(memDC, subtitle.c_str(), -1, &subRc,
                               DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }

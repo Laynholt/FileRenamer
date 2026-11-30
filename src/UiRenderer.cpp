@@ -4,6 +4,8 @@
 #include <objidl.h>
 #include <gdiplus.h>
 
+#include <algorithm>
+
 using namespace Gdiplus;
 
 void UiRenderer::DrawBackground(HDC hdc, const RECT& rect) {
@@ -12,39 +14,54 @@ void UiRenderer::DrawBackground(HDC hdc, const RECT& rect) {
     DeleteObject(bgBrush);
 }
 
+namespace {
+void AddRoundedRect(GraphicsPath& path, float x, float y, float w, float h, float r) {
+    if (w <= 0.0f || h <= 0.0f) return;
+    r = (std::min)(r, (std::min)(w, h) * 0.5f);
+    if (r <= 0.0f) {
+        path.AddRectangle(RectF(x, y, w, h));
+        return;
+    }
+    const float d = r * 2.0f;
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+} // namespace
+
 void UiRenderer::DrawCard(HDC hdc, const RECT& rect, const std::wstring& title,
                           const std::wstring& badgeText, COLORREF badgeColor) {
     {
         Graphics graphics(hdc);
         graphics.SetSmoothingMode(SmoothingModeHighQuality);
+        graphics.SetPixelOffsetMode(PixelOffsetModeHighQuality);
 
         const Color cardBg = AppTheme::ToGdiPlus(AppTheme::CardBg);
         const Color borderColor = AppTheme::ToGdiPlus(AppTheme::CardBorder);
 
-        GraphicsPath path;
-        const int radius = 10;
-        path.AddArc(rect.left, rect.top, radius * 2, radius * 2, 180, 90);
-        path.AddArc(rect.right - radius * 2, rect.top, radius * 2, radius * 2, 270, 90);
-        path.AddArc(rect.right - radius * 2, rect.bottom - radius * 2, radius * 2, radius * 2, 0, 90);
-        path.AddArc(rect.left, rect.bottom - radius * 2, radius * 2, radius * 2, 90, 90);
-        path.CloseFigure();
+        const float x = static_cast<float>(rect.left);
+        const float y = static_cast<float>(rect.top);
+        const float w = static_cast<float>(rect.right - rect.left);
+        const float h = static_cast<float>(rect.bottom - rect.top);
+        const float radius = 10.0f;
 
         GraphicsPath shadowPath;
-        const int shadowOffset = 2;
-        shadowPath.AddArc(rect.left + shadowOffset, rect.top + shadowOffset, radius * 2, radius * 2, 180, 90);
-        shadowPath.AddArc(rect.right - radius * 2 + shadowOffset, rect.top + shadowOffset, radius * 2, radius * 2, 270, 90);
-        shadowPath.AddArc(rect.right - radius * 2 + shadowOffset, rect.bottom - radius * 2 + shadowOffset, radius * 2, radius * 2, 0, 90);
-        shadowPath.AddArc(rect.left + shadowOffset, rect.bottom - radius * 2 + shadowOffset, radius * 2, radius * 2, 90, 90);
-        shadowPath.CloseFigure();
-
-        SolidBrush shadowBrush(Color(64, 0, 0, 0));
+        AddRoundedRect(shadowPath, x + 1.0f, y + 2.0f, w, h, radius);
+        SolidBrush shadowBrush(Color(52, 0, 0, 0));
         graphics.FillPath(&shadowBrush, &shadowPath);
 
+        // Inset by 0.5px so fill never bleeds past the centered 1px anti-aliased border.
+        GraphicsPath cardPath;
+        AddRoundedRect(cardPath, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, radius - 0.5f);
+
         SolidBrush cardBrush(cardBg);
-        graphics.FillPath(&cardBrush, &path);
+        graphics.FillPath(&cardBrush, &cardPath);
 
         Pen borderPen(borderColor, 1.0f);
-        graphics.DrawPath(&borderPen, &path);
+        borderPen.SetAlignment(PenAlignmentCenter);
+        graphics.DrawPath(&borderPen, &cardPath);
     }
 
     // Use GDI DrawTextW instead of Gdiplus::FontFamily to avoid a ~1s cold font

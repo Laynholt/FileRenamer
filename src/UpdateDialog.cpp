@@ -473,7 +473,8 @@ void UpdateDialog::Paint(HDC hdc) {
 
     {
         Gdiplus::Graphics g(memDC);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
         Gdiplus::SolidBrush badgeBg(AppTheme::ToGdiPlus(accentColor, 34));
         g.FillEllipse(&badgeBg, iconX, iconY, iconSize, iconSize);

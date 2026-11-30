@@ -653,7 +653,7 @@ void PreviewTable::PaintContent(HDC hdc, const RECT& dirtyRect) {
         DeleteObject(rowBrush);
 
         if (row == m_selectedRow || isConflict) {
-            RECT barRc = { ox, y, ox + 3, y + rowH };
+            RECT barRc = { ox + 2, y + 3, ox + 5, y + rowH - 4 };
             HBRUSH barBrush = CreateSolidBrush(AppTheme::ToColorRef(isConflict ? AppTheme::Danger : AppTheme::Accent));
             FillRect(memDC, &barRc, barBrush);
             DeleteObject(barBrush);
@@ -670,7 +670,8 @@ void PreviewTable::PaintContent(HDC hdc, const RECT& dirtyRect) {
             const float iconSize = 13.0f;
             {
                 Gdiplus::Graphics g(memDC);
-                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+                g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
                 DrawFolderGlyph(g, static_cast<float>(leftTextX),
                                 static_cast<float>(y) + (rowH - iconSize * 0.78f) * 0.5f, iconSize);
             }
